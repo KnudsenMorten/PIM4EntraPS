@@ -874,10 +874,13 @@ function Get-PimWorkloadAssignmentHold {
         if ($Context -and $Context['__pimScopeWarnings'] -is [System.Collections.Generic.List[string]]) { $Context['__pimScopeWarnings'].Add($msg) }
         return [pscustomobject]@{ pimApplied = $false; held = $true; workload = "$($g.workload)"; state = 'dataOps'; reason = $msg }
     }
+    # HOLD-SHOWS-WHY-1: what the page shows at the change: the reason and the next step, in plain words ('reason' stays the log's line).
+    $step = if ("$($g.workload)" -eq 'AzureRbac') { 'Azure resources' } else { 'Workloads' }
+    $say = ("{0} is not given yet, because something it needs is not in place: {1}. What to do: open Get started > {2}. It shows what is missing and how to give it. After that PIM Manager gives this access by itself on its next run." -f $What, (@($g.reasons) -join '; '), $step)
     $msg = ("HELD: {0} is NOT assigned -- held: {1} prerequisites not green ({2}) -- run Initialize-PimWorkloadPrereqs.ps1 -Workload {1}. {3}. The group itself is created; the assignment is made on the first run after the prerequisites are green." -f $What, $g.workload, $g.state, (@($g.reasons) -join '; '))
     Write-Warning "  [$Scope] $msg"
     if ($Context -and $Context['__pimScopeWarnings'] -is [System.Collections.Generic.List[string]]) { $Context['__pimScopeWarnings'].Add($msg) }
-    return [pscustomobject]@{ pimApplied = $false; held = $true; workload = "$($g.workload)"; state = "$($g.state)"; reason = $msg }
+    return [pscustomobject]@{ pimApplied = $false; held = $true; workload = "$($g.workload)"; state = "$($g.state)"; reason = $msg; say = $say }
 }
 
 function Get-PimWorkloadPrereqHeldReasons {

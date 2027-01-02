@@ -262,7 +262,8 @@ function Get-PimJobCadenceDecision {
         $abandoned = " (the run started at $(ConvertTo-PimJobCadenceStamp $last.startedUtc) never recorded an end -- treated as abandoned)"
     }
     $rn = ConvertTo-PimJobCadenceUtc (Get-PimJobCadenceValue -Object $RunNow -Key 'requestedUtc')
-    if ($rn -and (-not $last.startedUtc -or $rn -gt $last.startedUtc)) {
+    # Not older, instead of newer: both times are whole seconds, and a change saved in the second a run started may have come too late for it.
+    if ($rn -and (-not $last.startedUtc -or $rn -ge $last.startedUtc)) {
         $by = "$(Get-PimJobCadenceValue -Object $RunNow -Key 'requestedBy')".Trim()
         $why = "$(Get-PimJobCadenceValue -Object $RunNow -Key 'reason')".Trim()
         return (& $mk $true 'run-now' ("Run now was requested at $(ConvertTo-PimJobCadenceStamp $rn)$(if ($by) { " by $by" })$(if ($why) { " ($why)" })$(if (-not $sched.enabled) { ' -- it runs although the job is disabled in the Job schedule' })$abandoned") '')
@@ -511,7 +512,7 @@ function Get-PimJobCadenceStatus {
     $last = Get-PimJobCadenceLastRunView -LastRun $LastRun
     $d = Get-PimJobCadenceDecision -Job $Job -Schedule $Schedule -LastRun $LastRun -RunNow $RunNow -NowUtc $NowUtc
     $rn = ConvertTo-PimJobCadenceUtc (Get-PimJobCadenceValue -Object $RunNow -Key 'requestedUtc')
-    $pending = [bool]($rn -and (-not $last.startedUtc -or $rn -gt $last.startedUtc))
+    $pending = [bool]($rn -and (-not $last.startedUtc -or $rn -ge $last.startedUtc))
     $nextText = switch ($d.code) {
         'in-progress' { "running now (started $(ConvertTo-PimJobCadenceStamp $last.startedUtc))" }
         'disabled'    { 'disabled -- it does not run until enabled here (Run now still runs it once)' }

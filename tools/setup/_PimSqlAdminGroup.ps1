@@ -1406,7 +1406,7 @@ function Remove-PimSqlAdminGroupMember {
       passes it): the object id of the identity RUNNING this. Only when it EQUALS -MemberObjectId may a member that is the
       Invardia Support app be removed -- a build releasing its OWN temporary membership. Any other Support-app member is not
       removed by THIS generic step: the Support app is never a member (SQLADMIN-SUPPORT-NEVER-1), and any access it holds is taken
-      out by the ONE reviewed close (Invoke-PimSupportSqlAdminGroupClose: a support session's close, the end of an installation it
+      out by the ONE reviewed close (Invoke-PimSupportSqlAdminGroupClose: the end of the support access, the end of an installation it
       runs, or Grant-PimSupportAccess.ps1 -Remove).
     #>
     param(

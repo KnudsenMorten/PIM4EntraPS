@@ -118,6 +118,12 @@ RUN rm -rf tests internal legacy launcher diagnostics output tools/pim-manager/n
 # ^ §100.61: the PDF font is VENDORED in the repo (DejaVu Sans 2.37, tools/pim-manager/third-party/fonts, pinned by SHA-256
 #   in third-party/NOTICE.txt) -- no package manager and no extra network at build time; a changed file fails the build.
 
+# BEAT-FROM-THE-IMAGE-1: the liveness timer of the jobs, compiled here from the source in engine/_shared/PIM-Beat.ps1. The same image and
+# its own PowerShell: nothing is fetched. A source that does not compile fails the build.
+RUN mkdir -p /src/beat \
+ && pwsh -NoProfile -Command '$ErrorActionPreference = "Stop"; . ./engine/_shared/PIM-Beat.ps1; Add-Type -TypeDefinition $script:PimBeatTypeSource -Language CSharp -OutputAssembly /src/beat/PimProcessBeat.dll' \
+ && test -s /src/beat/PimProcessBeat.dll
+
 # ---- stage 3: runtime ----
 FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:20ea3ff66cb468380b277c332b64cf816a385e44179a11f43fbd9385de4b0f60
 
@@ -203,6 +209,10 @@ COPY --from=src /src/PIM4EntraPS/tools/pim-manager/third-party/PDFsharp-MigraDoc
 COPY --from=src /src/PIM4EntraPS/tools/pim-manager/third-party/fonts/ /opt/pdf/fonts/
 ENV PIM_PDF_DLL_DIR=/opt/pdf
 ENV PIM_PDF_FONT_DIR=/opt/pdf/fonts
+
+# BEAT-FROM-THE-IMAGE-1: the compiled liveness timer (PIM-Beat.ps1 loads it; without it the job compiles the same source itself)
+COPY --from=src /src/beat/PimProcessBeat.dll /opt/beat/PimProcessBeat.dll
+ENV PIM_BEAT_DLL=/opt/beat/PimProcessBeat.dll
 
 WORKDIR /app
 # the PRUNED solution tree from stage 2 (§100.52) -- not the build context: tests / internal / legacy / launcher /

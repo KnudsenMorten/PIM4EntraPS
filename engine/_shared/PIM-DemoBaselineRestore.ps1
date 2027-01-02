@@ -240,7 +240,7 @@ function Invoke-PimDemoBaselineRestoreJob {
             detail = "HELD by the mass-change check -- nothing was restored (rows or settings)$wi. $hs A SuperAdmin restores the baseline $bid by hand on Backups & restore." })
     }
     if (@($cr.errors).Count) {
-        throw ("[demo-baseline-restore] the rows of the baseline $bid were restored only in part (commit $($cr.commitId)): " + (@($cr.errors | ForEach-Object { "$($_.entity): $($_.error)" }) -join '; '))
+        throw ("[demo-baseline-restore] the rows of the baseline $bid could not be put back, all lists together or none (commit $($cr.commitId)): " + (@($cr.errors | ForEach-Object { "$($_.entity): $($_.error)" }) -join '; '))
     }
     $rowText = @($cr.written | ForEach-Object { "$($_.entity) (+$($_.adds) ~$($_.modifies) -$($_.removes))" }) -join ', '
     if ($WhatIf) {

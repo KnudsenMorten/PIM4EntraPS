@@ -130,6 +130,42 @@ function Get-PimManagerSuperAdminAddresses {
     return $o
 }
 
+function Get-PimManagerAskerStop {
+    <#
+      GUARD-ASKER-1: at the second yes, is the person who asked still a SuperAdmin? Read now, not from memory. '' = yes; else the sentence
+      that refuses. Matched on the object id; a record without one (an earlier version) on the sign-in name, and no match there tells nothing about the
+      person. An access table that is proven not to be made yet holds nobody, as in Get-PimManagerRole. NEVER throws: not readable = refused.
+    #>
+    param([AllowEmptyString()][string]$Name = '', [AllowEmptyString()][string]$ObjectId = '')
+    $who = $(if ("$Name".Trim()) { "$Name".Trim() } else { 'the person' })
+    $unread = "it could not be read whether $who, who asked for this, is still a SuperAdmin. Nothing was released or changed. Try again in a few minutes."
+    try {
+        $ph = Get-PimManagerAccessPhase; $phase = "$($ph.phase)"
+        if ($phase -notin 'table', 'transition') { return $unread }
+        $noTable = ($phase -eq 'transition' -and $ph.tableAbsent)
+        $script:PimTransitionSourceCache = $null   # the old access list is read again now too
+        $super = $false; $inTable = $false
+        if ("$ObjectId".Trim()) {
+            $g = Find-PimAccessGrant -ConnectionString "$($script:PimSqlCs)" -ObjectId $ObjectId -TenantId (Get-PimManagerInstallTenantId)
+            if (-not $g.ok -and -not $noTable) { return $unread }
+            $inTable = [bool]$g.found; $super = ($g.found -and "$($g.role)" -eq 'SuperAdmin')
+        } else {
+            $all = Get-PimManagerSuperAdminAddresses
+            if (-not $all.ok -and -not $noTable) { return $unread }
+            $super = ("$Name".Trim() -and (@($all.addresses) + @($all.without)) -contains "$Name".Trim())
+        }
+        if (-not $inTable -and -not $super -and $phase -eq 'transition') {   # a grant in the table decides first
+            $t = Get-PimManagerTransitionRole -Identity $Name -ObjectId $ObjectId
+            if (-not $t.ok) { return $unread }
+            $super = ($t.found -and "$($t.role)" -eq 'SuperAdmin')
+        }
+        if ($super) { return '' }
+    } catch { return $unread }
+    $then = 'Nothing was released or changed. Revoke or reject it here, and ask for it yourself if it is still needed.'
+    if (-not "$ObjectId".Trim()) { return "this was asked in an earlier version, and the record does not tell for certain which account asked$(if ("$Name".Trim()) { " (it says $who)" }). $then" }
+    return "$who, who asked for this, is not a SuperAdmin any more. $then"
+}
+
 function Get-PimManagerMailBlock {
     <# '' when PIM Manager can hand a mail to the engine; else why no mail goes out at all. NEVER throws. #>
     try { $ec = Get-PimManagerEmailControlsStored; if ($ec -and -not $ec.readFailed -and [bool]$ec.killSwitch) { return 'all mail is switched off in PIM Manager' } } catch { }
@@ -180,6 +216,61 @@ function Send-PimManagerSuperAdminNotice {
         if (@($sa.without).Count) { $note += " Not told, no mail address: $(@($sa.without) -join ', ')." }
         return [ordered]@{ told = $true; recipients = $n; without = @($sa.without); queueId = "$($q.id)"; note = $note }
     } catch { return (& $no 'the mail could not be made') }
+}
+
+function Send-PimManagerCompanyNotice {
+    <#
+      GUARD-CHANGE-SECOND-1: one mail to the company's own addresses: the alert recipients (Alerting > Recipients), and when none is set the Support e-mail.
+      Handed to the engine like every mail of the page. NEVER throws. Returns { handedOver; to; queueId; note } -- note = the sentence the page shows.
+    #>
+    param([Parameter(Mandatory)][string]$Title, [Parameter(Mandatory)][string]$Detail)
+    $no = { param($why) [ordered]@{ handedOver = $false; to = @(); queueId = ''; note = "No mail could be sent: $why." } }
+    try {
+        $list = @((Get-PimManagerSettingObject -Name 'Alerting').recipients); $set = @($list | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^[^@\s]+@[^@\s]+$' } | Sort-Object -Unique)
+        if (-not $set.Count) { $set = @("$(Get-PimSetting -Name 'SupportEmail')".Trim().Trim('"') | Where-Object { $_ -match '^[^@\s]+@[^@\s]+$' }) }
+        if (-not $set.Count) { return (& $no 'the company has no address in PIM Manager (Alerting > Recipients)') }
+        $block = Get-PimManagerMailBlock
+        if ($block) { return (& $no $block) }
+        $tc = $null; try { $tc = Get-PimManagerTenantContext } catch { $tc = $null }
+        $tokens = @{
+            AlertTitle = $Title; AlertEvent = 'setting-change'; AlertDetail = $Detail; AlertTab = 'guards'
+            TenantName = "$(if ($tc) { $tc.tenantName })"; Instance = "$($script:PimInstanceName)"
+            AlertHeadline = $Title; AlertAction = 'Check that this was intended. It is in the audit trail.'
+            WhenUtc = [datetime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
+            AlertWho = 'Customer'; AlertStatus = 'Warning'; AlertProblem = $Detail; AlertTodo = 'Check that this was intended.'; AlertFindings = @()
+        }
+        $q = Add-PimManagerNotifyRequest -MailType 'alert-notice' -Tokens $tokens -Recipients $set -Event 'setting-change'
+        if (-not $q -or -not $q.queued) { return (& $no 'the mail could not be handed to the engine') }
+        $note = "The engine mails $($set -join ', ') about it, within a few minutes."
+        $det = Get-PimManagerMailDetour; if ($det) { $note += " But $det." }
+        return [ordered]@{ handedOver = $true; to = $set; queueId = "$($q.id)"; note = $note }
+    } catch { return (& $no 'the mail could not be made') }
+}
+
+function Get-PimManagerSuperAdminPeople {
+    <# GUARD-CHANGE-SECOND-1: how many people count as SuperAdmin (now or in the last 72 hours), the one who asks included: @{ ok; count; until; error }. While the old access list still applies
+       beside the access table the number is not known. NEVER throws. #>
+    try {
+        if ("$((Get-PimManagerAccessPhase).phase)" -ne 'table') { return @{ ok = $false; count = 0; error = 'the move to the new access list is not finished; the next update run does that' } }
+        $me = Get-PimManagerRole
+        return (Get-PimSecondPersonPeople -ConnectionString "$($script:PimSqlCs)" -TenantId (Get-PimManagerInstallTenantId) -MeName "$($me.identity)" -MeOid "$($me.objectId)")
+    } catch { return @{ ok = $false; count = 0; error = "$(("$($_.Exception.Message)" -split "`n")[0])" } }
+}
+
+function Set-PimManagerGuardSecondPerson {
+    <# The setting GuardReleaseSecondPerson, written and audited here only. THROWS = not saved. GUARD-CHANGE-SECOND-1: from on to off only with -ApprovedBy (the second
+       SuperAdmin), or with -Alone = why one person was enough. #>
+    param([Parameter(Mandatory)][bool]$Enabled, [Parameter(Mandatory)][string]$By, [string]$ApprovedBy = '', [string]$ReleaseId = '', [string]$Alone = '')
+    $isOn = Test-PimGuardReleaseSecondPersonOn
+    if (-not $Enabled -and $isOn -and -not $ApprovedBy -and -not $Alone) { throw 'SECOND-PERSON -- a second SuperAdmin must approve this. Nothing was changed.' }
+    if ($ApprovedBy -and -not $isOn) { throw 'REFUSED -- the second person for a release is off already. Nothing was changed.' }
+    $before = $null; try { $before = Get-PimManagerSettingObject -Name 'GuardReleaseSecondPerson' } catch { $before = $null }
+    $val = [ordered]@{ enabled = $Enabled; by = $By; atUtc = [datetime]::UtcNow.ToString('o') }
+    Set-PimManagerSettingObject -Name 'GuardReleaseSecondPerson' -Value $val
+    $after = [ordered]@{}; foreach ($k in $val.Keys) { $after[$k] = $val[$k] }
+    if ($ApprovedBy) { $after['approvedBy'] = $ApprovedBy }; if ($ReleaseId) { $after['releaseId'] = $ReleaseId }
+    if ($Alone) { $after['doneAlone'] = $true; $after['whyAllowed'] = $Alone }
+    Write-PimManagerAuditEvent -Action 'settings.guard-release-second-person' -Target 'GuardReleaseSecondPerson' -Before $before -After $after -Result 'ok'
 }
 
 function Send-PimManagerMailMovedNotice {
@@ -448,13 +539,20 @@ function Save-PimManagerNoticeNote {
     return $sentence
 }
 
+function Get-PimManagerCallerOid {
+    # The object id of the person who asks or decides now, by the same rule as on the record of a guard (Add-PimManagerAskerId). '' = not known.
+    if ($script:PimHosted) { return "$script:CurrentRequestOid".Trim().ToLowerInvariant() }
+    if (-not (Get-Command Get-PimManagerLocalAccessKey -ErrorAction SilentlyContinue)) { return '' }
+    return "$((Get-PimManagerLocalAccessKey).oid)".Trim().ToLowerInvariant()
+}
+
 function Get-PimManagerSecondPersonOpenRequest {
     <# The open request to switch the second person off, as THIS caller sees it, or $null when there is none (also when a second
        person is not needed). THROWS when it cannot be read. #>
     if (-not (Get-PimManagerSecondPerson).on) { return $null }
     $q = (Get-PimSecondPersonChange -ConnectionString (Get-PimManagerSettingCs)).request
     if (-not (Test-PimSecondPersonChangeOpen -Request $q)) { return $null }
-    $mine = Test-PimSecondPersonSamePerson -A "$((Get-PimManagerRole).identity)" -AOid "$script:CurrentRequestOid" -B $q.maker -BOid $q.makerOid
+    $mine = Test-PimSecondPersonSamePerson -A "$((Get-PimManagerRole).identity)" -AOid (Get-PimManagerCallerOid) -B $q.maker -BOid $q.makerOid
     return [ordered]@{ id = $q.id; maker = $q.maker; justification = $q.justification; createdUtc = $q.createdUtc; expiresUtc = $q.expiresUtc; isMaker = [bool]$mine; canDecide = [bool](-not $mine); canCancel = [bool]$mine }
 }
 
@@ -504,7 +602,7 @@ function Invoke-PimManagerSecondPersonSet {
     $mfa = Get-PimManagerRequestMultifactor -Request $Request
     try {
         $recent = $null; if (-not $Enable) { $recent = Get-PimManagerRecentSuperAdmins }
-        $r = Invoke-PimSecondPersonSwitch -ConnectionString (Get-PimManagerSettingCs) -Enable $Enable -By $me -ByOid "$script:CurrentRequestOid" -Justification $Justification -RecentSuperAdmins $recent
+        $r = Invoke-PimSecondPersonSwitch -ConnectionString (Get-PimManagerSettingCs) -Enable $Enable -By $me -ByOid (Get-PimManagerCallerOid) -Justification $Justification -RecentSuperAdmins $recent
     } catch {
         Write-PimManagerAuditEvent -Action 'settings.second-person' -Target 'SecondPersonApproval' -After ([ordered]@{ asked = $(if ($Enable) { 'on' } else { 'off' }); by = $me; error = "$($_.Exception.Message)" }) -Result 'error'
         return (& $ans 503 ([ordered]@{ ok = $false; error = 'The setting could not be read or saved just now. Nothing was changed. Try again in a few minutes.' }))
@@ -538,7 +636,7 @@ function Invoke-PimManagerSecondPersonDecide {
     if (-not (Test-PimManagerPersonSuperAdmin)) { return (& $ans 403 ([ordered]@{ ok = $false; error = 'Only a signed-in SuperAdmin can decide this.' })) }
     if (-not "$RequestId".Trim()) { return (& $ans 400 ([ordered]@{ ok = $false; error = 'requestId is required' })) }
     $me = "$((Get-PimManagerRole).identity)".Trim(); $mfa = Get-PimManagerRequestMultifactor -Request $Request
-    try { $r = Invoke-PimSecondPersonChangeDecision -ConnectionString (Get-PimManagerSettingCs) -RequestId $RequestId -Actor $me -ActorOid "$script:CurrentRequestOid" -Decision $Decision -Note $Note }
+    try { $r = Invoke-PimSecondPersonChangeDecision -ConnectionString (Get-PimManagerSettingCs) -RequestId $RequestId -Actor $me -ActorOid (Get-PimManagerCallerOid) -Decision $Decision -Note $Note -AskerStop { param($q) Get-PimManagerAskerStop -Name "$($q.maker)" -ObjectId "$($q.makerOid)" } }
     catch {
         Write-PimManagerAuditEvent -Action "settings.second-person.$Decision" -Target 'SecondPersonApproval' -After ([ordered]@{ requestId = $RequestId; by = $me; error = "$($_.Exception.Message)" }) -Result 'error'
         return (& $ans 503 ([ordered]@{ ok = $false; error = 'The request could not be decided just now. A second person is still needed. Try again in a few minutes.' }))

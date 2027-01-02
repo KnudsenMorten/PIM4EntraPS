@@ -163,7 +163,7 @@ WHERE c.CommittedUtc > @t ORDER BY c.Id
         if ($there -and $Owner) { $there = (@("$(Get-PimAutoExtendField $a 'Owners')" -split '[|;,\s]+' | Where-Object { $_ -ieq $Owner }).Count -gt 0) }
         elseif ($there) { $there = ("$(Get-PimAutoExtendField $a 'Action')".Trim() -ine 'Remove') }
         if (-not $there) { $gone = $true; continue }
-        if ($gone -and "$($r.Source)".Trim() -in @('gui', 'queue')) { return @{ by = "$($r.InitiatedBy)"; utc = (ConvertTo-PimAccessEndText $r.CommittedUtc) } }
+        if ($gone -and "$($r.Source)".Trim() -in @('gui', 'owner', 'queue')) { return @{ by = "$($r.InitiatedBy)"; utc = (ConvertTo-PimAccessEndText $r.CommittedUtc) } }
         $gone = $false   # put back by a restore, an undo or PIM itself: that is not a person's new line
     }
     return $null

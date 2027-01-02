@@ -216,6 +216,12 @@ function Get-PimPendingReminderItems {
     foreach ($g in @(& $f $Sources 'guardReleases')) {
         if ($null -eq $g) { continue }
         $id = "$(& $f $g 'id')"; if ($id -notmatch '^[A-Za-z0-9._-]{1,80}$') { continue }
+        $chg = "$(& $f $g 'change')"
+        if ($chg) {
+            & $add "guardrel:$id" 'approval' 'Guards' ("Change of a guard waiting for a second SuperAdmin: {0}" -f "$(& $f $g 'guardId')") `
+                ("{0} asked to change {1} -- a different SuperAdmin approves it" -f "$(& $f $g 'createdBy')", $chg) 'guards' "release=$id" 'Approve or revoke the change' (& $f $g 'createdUtc')
+            continue
+        }
         & $add "guardrel:$id" 'approval' 'Guards' ("Guard release waiting for a second SuperAdmin: {0}" -f "$(& $f $g 'guardId')") `
             ("Released by {0} -- a different SuperAdmin approves it" -f "$(& $f $g 'createdBy')") 'guards' "release=$id" 'Approve or revoke the release' (& $f $g 'createdUtc')
     }
@@ -614,7 +620,7 @@ function Get-PimPendingReminderSources {
             $src.approvals = @(Select-PimPendingReminderApprovals -Requests $src.approvals -SecondPerson $false -MakerChecker $mcOn -SuperAdmins @(Get-PimPendingReminderSuperAdmins))
         }
         $cut = $now.AddDays(-7)
-        $src.offboardApproved = @($all | Where-Object { "$(& $f $_ 'status')" -eq 'Approved' -and "$(& $f $_ 'action')" -eq 'offboard' -and -not "$(& $f $_ 'executedUtc')".Trim() } | Where-Object {
+        $src.offboardApproved = @($all | Where-Object { "$(& $f $_ 'status')" -eq 'Approved' -and "$(& $f $_ 'action')" -eq 'offboard' -and "$($_.detail.kind)" -ne 'whole-save' -and -not "$(& $f $_ 'executedUtc')".Trim() } | Where-Object {
                 $t = ConvertTo-PimPendingReminderUtc (& $f $_ 'decidedUtc'); $t -and $t -ge $cut } |
             ForEach-Object { [pscustomobject]@{ id = "$(& $f $_ 'id')"; target = "$(& $f $_ 'target')"; decidedUtc = "$(& $f $_ 'decidedUtc')" } })
     } catch { $errs.Add("approval requests: $($_.Exception.Message)") }
@@ -632,12 +638,12 @@ function Get-PimPendingReminderSources {
     try {
         if (Get-Command Get-PimGuardReleaseCatalog -ErrorAction SilentlyContinue) {
             $relKind = @{}; foreach ($g in @(Get-PimGuardReleaseCatalog)) { $relKind["$($g.guardId)".ToLowerInvariant()] = "$($g.release)" }
-            $rels = @(@(& $f (& $read 'GuardReleases') 'releases') | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ r = $_; state = (Get-PimGuardReleaseState -Release $_ -NowUtc $now) } })
+            $rels = @(Join-PimGuardReleaseUses -Releases @(@(& $f (& $read 'GuardReleases') 'releases') | Where-Object { $_ }) -Used (& $read 'GuardReleasesUsed') | ForEach-Object { [pscustomobject]@{ r = $_; state = (Get-PimGuardReleaseState -Release $_ -NowUtc $now) } })
             $covered = @{}; foreach ($x in @($rels | Where-Object { $_.state -in @('active', 'pending') })) { $covered[("{0}|{1}|{2}" -f "$($x.r.guardId)", "$($x.r.scope)", "$($x.r.planHash)").ToLowerInvariant()] = $true }
-            $src.guardHolds = @(@(& $f (& $read 'GuardHolds') 'holds') | Where-Object { $_ -and "$($_.planHash)".Trim() -and $relKind["$($_.guardId)".Trim().ToLowerInvariant()] -eq 'release' -and
+            $src.guardHolds = @(Join-PimGuardHolds -Shared (& $read 'GuardHolds') -Own (& $read 'GuardHoldsWorker') | Where-Object { $_ -and "$($_.planHash)".Trim() -and $relKind["$($_.guardId)".Trim().ToLowerInvariant()] -eq 'release' -and
                     -not $covered[("{0}|{1}|{2}" -f "$($_.guardId)", "$($_.scope)", "$($_.planHash)").ToLowerInvariant()] } |
                 ForEach-Object { [pscustomobject]@{ guardId = "$($_.guardId)".Trim().ToLowerInvariant(); scope = "$($_.scope)"; count = "$($_.count)"; planHash = "$($_.planHash)"; firstSeenUtc = "$($_.firstSeenUtc)" } })
-            $src.guardReleases = @($rels | Where-Object { $_.state -eq 'pending' } | ForEach-Object { [pscustomobject]@{ id = "$($_.r.id)"; guardId = "$($_.r.guardId)"; scope = "$($_.r.scope)"; createdBy = "$($_.r.createdBy)"; createdUtc = "$($_.r.createdUtc)" } })
+            $src.guardReleases = @($rels | Where-Object { $_.state -eq 'pending' } | ForEach-Object { [pscustomobject]@{ id = "$($_.r.id)"; guardId = "$($_.r.guardId)"; scope = "$($_.r.scope)"; createdBy = "$($_.r.createdBy)"; createdUtc = "$($_.r.createdUtc)"; change = (Get-PimGuardChangeText -Release $_.r) } })
         }
     } catch { $errs.Add("guards: $($_.Exception.Message)") }
     # 5. the break-glass account change waiting for a second SuperAdmin (read only -- the Manager closes an expired one). No second

@@ -119,22 +119,56 @@ function Get-PimSecondPersonState {
 function Get-PimSecondPersonCountSql {
     <# PURE. How many DIFFERENT people held a SuperAdmin grant at any moment of the last @hours hours: every row version (now and in
        pim.AccessGrantHistory) that was in the table in that time and in force in it. Someone removed, lowered or given an end date
-       an hour ago still counts. #>
+       an hour ago still counts.
+       -People: those same people one by one, not only how many: tid, id, nm; endedUtc (NULL = has the role now); isGroup; isOff (Microsoft says the account
+       is switched off or gone); lineUtc (when the line of that person in PIM Manager's list of administrators was last changed). #>
+    param([switch]$People)
+    if ($People) {
+        return @"
+SET NOCOUNT ON;
+DECLARE @now DATETIME2 = SYSUTCDATETIME();
+DECLARE @since DATETIME2 = DATEADD(HOUR, -@hours, @now);
+DECLARE @p TABLE (tid NVARCHAR(36), id NVARCHAR(36), nm NVARCHAR(400), endedUtc DATETIME2, isGroup INT NOT NULL DEFAULT 0, isOff INT NOT NULL DEFAULT 0, lineUtc DATETIME2);
+INSERT INTO @p (tid, id, nm, endedUtc)
+SELECT LOWER(CONVERT(NVARCHAR(36), PrincipalTenantId)), LOWER(CONVERT(NVARCHAR(36), PrincipalObjectId)), MAX(DisplayName),
+       NULLIF(MAX(CASE WHEN SysEndUtc > @now AND (ValidTo IS NULL OR ValidTo > @now) THEN CONVERT(DATETIME2, '9999-12-31')
+                       WHEN ValidTo IS NOT NULL AND ValidTo < SysEndUtc THEN ValidTo ELSE SysEndUtc END), CONVERT(DATETIME2, '9999-12-31'))
+  FROM pim.AccessGrant FOR SYSTEM_TIME ALL
+$(Get-PimSecondPersonCountWhere)
+ GROUP BY PrincipalTenantId, PrincipalObjectId;
+IF OBJECT_ID(N'pim.DirectoryPrincipal') IS NOT NULL
+BEGIN
+    UPDATE p SET isGroup = 1 FROM @p AS p JOIN pim.DirectoryPrincipal AS d ON d.Kind = N'group' AND d.ObjectId = p.id;
+    UPDATE p SET isOff = 1, nm = COALESCE(NULLIF(d.UserPrincipalName, N''), p.nm) FROM @p AS p JOIN pim.DirectoryPrincipal AS d ON d.Kind = N'user' AND d.ObjectId = p.id AND d.AccountEnabled = 0;
+END
+UPDATE p SET lineUtc = (SELECT MAX(r.UpdatedUtc) FROM pim.Rows AS r CROSS APPLY (SELECT CASE WHEN ISJSON(r.DataJson) = 1 THEN r.DataJson END AS d) AS j
+                         WHERE r.Entity = N'Account-Definitions-Admins' AND JSON_VALUE(j.d, '$.UserPrincipalName') = p.nm) FROM @p AS p;
+SELECT tid, id, nm, endedUtc, isGroup, isOff, lineUtc FROM @p;
+"@
+    }
     return @"
 DECLARE @now DATETIME2 = SYSUTCDATETIME();
 DECLARE @since DATETIME2 = DATEADD(HOUR, -@hours, @now);
 SELECT COUNT_BIG(*) AS n FROM (
   SELECT DISTINCT PrincipalTenantId, PrincipalObjectId
     FROM pim.AccessGrant FOR SYSTEM_TIME ALL
+$(Get-PimSecondPersonCountWhere)) AS p;
+"@
+}
+
+function Get-PimSecondPersonCountWhere {
+    # PURE. Which rows count: a SuperAdmin grant that was in the table and in force at any moment of the window.
+    return @"
    WHERE Scope = @scope AND Role = N'SuperAdmin'
      AND SysStartUtc <= @now AND SysEndUtc > @since
-     AND ValidFrom <= @now AND (ValidTo IS NULL OR ValidTo > @since)) AS p;
+     AND ValidFrom <= @now AND (ValidTo IS NULL OR ValidTo > @since)
 "@
 }
 
 function Get-PimSecondPersonSuperAdminCount {
-    <# @{ ok; count; error }. ok = $false: the count is NOT known (the caller needs a second person). -Query { param($sql, $p) }: seam. #>
-    param([AllowNull()][AllowEmptyString()][string]$ConnectionString = '', [int]$Hours = (Get-PimSecondPersonWindowHours), [scriptblock]$Query = $null)
+    <# @{ ok; count; error }. ok = $false: the count is NOT known (the caller needs a second person). -Query { param($sql, $p) }: seam.
+       -People: also .people, one row for each of them (Get-PimSecondPersonCountSql -People). #>
+    param([AllowNull()][AllowEmptyString()][string]$ConnectionString = '', [int]$Hours = (Get-PimSecondPersonWindowHours), [scriptblock]$Query = $null, [switch]$People)
     $o = @{ ok = $false; count = 0; error = '' }
     if (-not $Query) {
         if (-not "$ConnectionString".Trim()) { $o.error = 'no SQL store is connected'; return $o }
@@ -142,12 +176,72 @@ function Get-PimSecondPersonSuperAdminCount {
         $Query = { param($sql, $p) @(Invoke-PimSqlQuery -ConnectionString $spCs -Sql $sql -Parameters $p) }
     }
     try {
-        $rows = @(& $Query (Get-PimSecondPersonCountSql) @{ scope = 'manager'; hours = [int]$Hours })
+        $rows = @(& $Query (Get-PimSecondPersonCountSql -People:$People) @{ scope = 'manager'; hours = [int]$Hours })
+        if ($People) { $o.people = $rows; $o.count = $rows.Count; $o.ok = $true; return $o }
         $n = 0
         if ($rows.Count -ne 1 -or -not [int]::TryParse("$($rows[0].n)", [ref]$n)) { $o.error = 'the database gave no count'; return $o }
         $o.ok = $true; $o.count = $n
     } catch { $o.error = "$((("$($_.Exception.Message)") -split "`n")[0])" }
     return $o
+}
+
+function Get-PimSecondPersonPeople {
+    <#
+      GUARD-CHANGE-SECOND-1. How many different people count as SuperAdmin for the switch-off: @{ ok; count; until; error }. ok = $false: not known. NEVER throws.
+      The people are those of Get-PimSecondPersonSuperAdminCount: SuperAdmin now or in the last 72 hours. Not counted: an account that Microsoft says is switched
+      off or gone -- unless its line in PIM Manager was changed in those 72 hours (then PIM Manager may have switched it off itself), a grant of another tenant, and
+      a grant on a group (a role is given to a person's own object id). Two accounts of one person count once, when the lines that say so are older than 72 hours.
+      until = when nobody but the one who asks counts any more (a [datetime] in UTC); $null = somebody has the role now, so no time ends it.
+      -MeName / -MeOid: the SuperAdmin who asks, who is signed in and always counts. -Count, -Admins: seams.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$ConnectionString = '', [AllowEmptyString()][string]$TenantId = '', [Parameter(Mandatory)][string]$MeName, [AllowEmptyString()][string]$MeOid = '',
+          [AllowNull()][object]$Count = $null, [AllowNull()][object[]]$Admins = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $o = @{ ok = $false; count = 0; until = $null; error = '' }
+    try {
+        $hours = Get-PimSecondPersonWindowHours; $since = $NowUtc.ToUniversalTime().AddHours(-$hours)
+        $utc = { param($v) if ($null -eq $v -or -not "$v") { $null } else { [datetime]::SpecifyKind([datetime]$v, [DateTimeKind]::Utc) } }
+        if ($null -eq $Count) { $Count = Get-PimSecondPersonSuperAdminCount -ConnectionString $ConnectionString -Hours $hours -People }
+        if (-not $Count.ok) { $o.error = "$($Count.error)"; return $o }
+        if ($null -eq $Admins) {
+            $Admins = @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql "SELECT DataJson AS d FROM pim.Rows WHERE Entity = N'Account-Definitions-Admins' AND ISJSON(DataJson) = 1 AND UpdatedUtc <= @since" -Parameters @{ since = $since } | ForEach-Object { $_.d | ConvertFrom-Json })
+        }
+        $people = New-Object System.Collections.Generic.List[object]
+        $people.Add(@{ name = $MeName.Trim(); id = "$MeOid".Trim(); until = $null })
+        foreach ($s in @($Count.people | Where-Object { $_ })) {
+            if ([int]"$($s.isGroup)" -eq 1) { continue }
+            if ("$TenantId".Trim() -and "$($s.tid)" -ine "$TenantId".Trim()) { continue }
+            $ends = @(); $ended = & $utc $s.endedUtc
+            if ($ended) { $ends += $ended.AddHours($hours) }
+            if ([int]"$($s.isOff)" -eq 1) {
+                $line = & $utc $s.lineUtc
+                if (-not $line -or $line -le $since) { continue }
+                $ends += $line.AddHours($hours)
+            }
+            $until = @($ends | Sort-Object)[0]
+            $had = $null
+            foreach ($p in $people) { if ((Test-PimSamePerson -A $p.name -B "$($s.nm)" -Admins $Admins) -or ("$($p.id)" -and "$($p.id)" -ieq "$($s.id)")) { $had = $p; break } }
+            if (-not $had) { $people.Add(@{ name = "$($s.nm)"; id = "$($s.id)"; until = $until }) }
+            elseif ($had.until -and (-not $until -or $until -gt $had.until)) { $had.until = $until }
+        }
+        $others = @($people | Select-Object -Skip 1)
+        if ($others.Count -and -not @($others | Where-Object { -not $_.until }).Count) { $o.until = @($others | ForEach-Object { $_.until } | Sort-Object -Descending)[0] }
+        $o.ok = $true; $o.count = $people.Count
+    } catch { $o.error = "$((("$($_.Exception.Message)") -split "`n")[0])" }
+    return $o
+}
+
+function Resolve-PimGuardSecondPersonOff {
+    <# PURE. GUARD-CHANGE-SECOND-1. May the SuperAdmin who asks switch 'Second person for a release' off alone? @{ alone; why }. Only when it is known that nobody else could approve it. #>
+    param([AllowNull()][object]$People)
+    $h = Get-PimSecondPersonWindowHours
+    if ($null -ne $People -and $People.ok -and [int]$People.count -eq 1) { return @{ alone = $true; why = "Nobody else who can sign in has been SuperAdmin in the last $h hours, so nobody else could approve it." } }
+    $how = 'Another SuperAdmin approves it on Operations > Guards, under Releases. Is there nobody else? Give a second person the SuperAdmin role under Settings > Manager access & roles; that person can approve it.'
+    if ($null -eq $People -or -not $People.ok) { return @{ alone = $false; why = "PIM Manager could not count the SuperAdmins who can sign in ($(if ($People) { $People.error } else { 'no answer' })), so it needs a second one. $how" } }
+    if ($People.until) {
+        $t = ([datetime]$People.until).AddMinutes(1).ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+        return @{ alone = $false; why = "Somebody else was SuperAdmin in the last $h hours and counts until $t UTC, so a second one must approve it. From then on you can switch it off alone, if nobody else has the role. $how" }
+    }
+    return @{ alone = $false; why = "$([int]$People.count) people are SuperAdmin or were in the last $h hours, so a second one must approve it. $how" }
 }
 
 function Test-PimSecondPersonLoneSuperAdmin {
@@ -342,14 +436,16 @@ function Invoke-PimSecondPersonSwitch {
 function Invoke-PimSecondPersonChangeDecision {
     <#
       Another SuperAdmin decides (or the one who asked withdraws). The request is claimed first (compare-and-set), then the setting is
-      written; a write that fails leaves the second person ON and the request closed. { ok; code; reason; request; oldRow }. THROWS on a store failure.
+      written; a write that fails leaves the second person ON and the request closed. -AskerStop { param($request) }: why the one who asked
+      doesn't count any more ('' = still counts), asked before a yes (GUARD-ASKER-1). { ok; code; reason; request; oldRow }. THROWS on a store failure.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [string]$RequestId, [string]$Actor, [string]$ActorOid = '', [Parameter(Mandatory)][ValidateSet('approve', 'reject', 'cancel')][string]$Decision,
-          [string]$Note = '', [datetime]$NowUtc = [datetime]::UtcNow)
+          [string]$Note = '', [datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$AskerStop)
     $c = Get-PimSecondPersonChange -ConnectionString $ConnectionString
     $d = Resolve-PimSecondPersonChangeDecision -Request $c.request -RequestId $RequestId -Actor $Actor -ActorOid $ActorOid -Decision $Decision -NowUtc $NowUtc
     $out = { param($ok, $code, $w, $old = $true) [pscustomobject]@{ ok = [bool]$ok; code = $code; reason = $w; request = $c.request; oldRow = [bool]$old } }
     if (-not $d.ok) { return (& $out $false $d.code $d.reason) }
+    if ($AskerStop -and $d.code -eq 'approved') { $stop = "$(& $AskerStop $c.request)"; if ($stop) { return (& $out $false 'asker' $stop) } }
     $raw = Get-PimSqlSettingRaw -ConnectionString $ConnectionString -Name (Get-PimSecondPersonSettingName)
     $c.request.status = $d.code; $c.request.decidedBy = "$Actor".Trim(); $c.request.decidedUtc = $NowUtc.ToUniversalTime().ToString('o'); $c.request.note = "$Note".Trim()
     if (-not (Save-PimSecondPersonChange -ConnectionString $ConnectionString -Request $c.request -ExpectedRaw $c.raw)) { return (& $out $false 'conflict' 'Someone else decided this request at the same moment. Load the page again.') }

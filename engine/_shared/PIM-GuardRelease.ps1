@@ -81,6 +81,10 @@ function Get-PimGuardReleaseCatalog {
         [pscustomobject]@{ guardId = 'engine.last-global-admin'; title = 'Last Global Administrator'; release = 'release'; locked = ''
             protects = 'The tenant from being left without a Global Administrator.'
             what = 'A change PIM Manager makes by itself is held when it would leave the tenant with no Global Administrator. Give another person Global Administrator first; a release lets ONE run apply exactly the held plan. When another limit holds the same plan, each needs its own release, in any order. A release given before the update has to be given again.' }
+        # EMERGENCY-UNNAMED-1 (PIM-EmergencyUnnamed.ps1): one hold for all these accounts; a release lets one of them go for 24 hours.
+        [pscustomobject]@{ guardId = 'engine.emergency-unnamed'; title = 'No emergency account is named'; release = 'release'; locked = ''
+            protects = 'The emergency account you have not named yet.'
+            what = 'While no emergency account is named, PIM Manager changes nothing by itself on a person who is Global Administrator without an end: that could be your emergency account. Name your emergency accounts on the page Emergency access, and this guard has nothing more to do. If a person is an ordinary administrator, a SuperAdmin lets that one go: for 24 hours PIM Manager then does what its lists say.' }
         # PIM 100.72 (4): 'engine.ledger-unreadable' is telemetry, not a guard (Get-PimNotAGuardIds) -- the prune still removes
         # nothing while the ledger cannot be read, and heals on the next run that reads it.
         # PIM 100.82 (owner 2026-10-11): many policy changes in one run HOLD again (2.4.594 only warned), weakening or not; a SuperAdmin approves.
@@ -309,6 +313,44 @@ function New-PimGuardRelease {
     }
 }
 
+# ---- GUARD-CHANGE-SECOND-1: A CHANGE THAT MAKES A GUARD WEAKER WAITS FOR THE SAME SECOND PERSON AS A RELEASE ----------------------------
+function Test-PimGuardChange {
+    <# PURE. Is this release record a request to change a setting (field change), not a yes for a held list? #>
+    param([AllowNull()][object]$Release)
+    if ($null -eq $Release) { return $false }
+    return ("$($Release.change.kind)" -cin @('limit', 'leaver-first-time', 'second-person'))
+}
+
+function New-PimGuardChangeRequest {
+    <#
+      PURE. A request to raise the limit of a guard (kind limit), to switch accounts seen for the first time off without asking (kind leaver-first-time), or to
+      switch the second person for a release off (kind second-person). -Reason: why it waits, for the page.
+      It is a release record that waits, so the page, the mails and the approval are those of a release. No run can ever use it: its plan is
+      the change itself, and the second yes ends it at once (Approve-PimGuardRelease). THROWS: not a SuperAdmin, the person unknown.
+    #>
+    param([Parameter(Mandatory)][string]$GuardId, [Parameter(Mandatory)][ValidateSet('limit', 'leaver-first-time', 'second-person')][string]$Kind, [Parameter(Mandatory)][object]$From, [Parameter(Mandatory)][object]$To,
+          [switch]$Reset, [Parameter(Mandatory)][string]$By, [string]$Role = '', [string]$Reason = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not (Test-PimGuardSuperAdminRole -Role $Role)) { throw 'REFUSED -- only a SuperAdmin may change a guard.' }
+    if (-not "$By".Trim() -or "$By".Trim() -eq '<unauthenticated>') { throw 'REFUSED -- the person who asks is unknown.' }
+    $now = $NowUtc.ToUniversalTime(); $id = "$GuardId".Trim().ToLowerInvariant()
+    [pscustomobject][ordered]@{
+        id = [guid]::NewGuid().ToString(); guardId = $id; scope = ''; planHash = (Get-PimGuardPlanHash -GuardId $id -Scope '' -Keys @("guard-change|$Kind|$From|$To")); mode = 'one-run'
+        raiseTo = 0; createdBy = "$By".Trim(); createdUtc = $now.ToString('o'); reason = "$Reason".Trim()
+        expiresUtc = $now.AddHours([int](Get-PimGuardReleaseLifetimeHours)).ToString('o'); status = 'pending'; secondPerson = $true
+        approvedBy = ''; approvedUtc = ''; consumedUtc = ''; consumedBy = ''; revokedBy = ''; revokedUtc = ''; usedCount = 0
+        change = [pscustomobject][ordered]@{ kind = $Kind; from = $From; to = $To; reset = [bool]$Reset }
+    }
+}
+
+function Get-PimGuardChangeText {
+    <# PURE. What such a request asks for, in words ('' = it is no request to change something). #>
+    param([AllowNull()][object]$Release)
+    if (-not (Test-PimGuardChange -Release $Release)) { return '' }
+    if ("$($Release.change.kind)" -ceq 'limit') { return "the limit from $($Release.change.from) to $($Release.change.to)" }
+    if ("$($Release.change.kind)" -ceq 'second-person') { return "'Second person for a release' from on to off" }
+    return "'$(Get-PimLeaverFirstTimeLabel)' to 'Switch them off without asking'"
+}
+
 function Get-PimGuardReleaseAuditAction {
     <# PURE. GUARD-1: the audit action of a release just made. Active = it releases the hold: guard.release.approve. Pending =
        nothing is released yet: guard.release.request (the second person's yes is then the one guard.release.approve). #>
@@ -318,14 +360,17 @@ function Get-PimGuardReleaseAuditAction {
 }
 
 function Approve-PimGuardRelease {
-    <# PURE. The second person approves a PENDING release. THROWS: not SuperAdmin, the same person, not pending (or expired). #>
-    param([Parameter(Mandatory)][object]$Release, [Parameter(Mandatory)][string]$By, [string]$Role = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    <# PURE. The second person approves a PENDING release. -AskerStop: why the one who asked no longer counts, read by the caller now
+       ('' = still a SuperAdmin). THROWS: not SuperAdmin, the same person, not pending (or expired), -AskerStop. #>
+    param([Parameter(Mandatory)][object]$Release, [Parameter(Mandatory)][string]$By, [string]$Role = '', [datetime]$NowUtc = [datetime]::UtcNow, [string]$AskerStop = '')
     if (-not (Test-PimGuardSuperAdminRole -Role $Role)) { throw 'REFUSED -- only a SuperAdmin may approve a guard release.' }
     if (Test-PimSamePerson -A $By -B "$($Release.createdBy)") { throw 'REFUSED -- the second person must be a different SuperAdmin than the one who released it.' }
     $st = Get-PimGuardReleaseState -Release $Release -NowUtc $NowUtc
     if ($st -ne 'pending') { throw "REFUSED -- the release is $st, not waiting for approval." }
+    if ($AskerStop) { throw "REFUSED -- $AskerStop" }
     $r = [pscustomobject]@{}; foreach ($p in $Release.PSObject.Properties) { $r | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value }
     $r.status = 'active'; $r.approvedBy = "$By".Trim(); $r.approvedUtc = $NowUtc.ToUniversalTime().ToString('o')
+    if (Test-PimGuardChange -Release $r) { $r.status = 'consumed'; $r.consumedUtc = $r.approvedUtc; $r.consumedBy = 'the change itself' }   # the caller makes the change now; nothing is left to use
     $r
 }
 
@@ -364,7 +409,7 @@ function Find-PimGuardRelease {
     $h = "$PlanHash".Trim().ToLowerInvariant(); if ($h -notmatch '^[0-9a-f]{64}$') { return $null }
     $sc = "$Scope".Trim().ToLowerInvariant()
     foreach ($r in @($Releases)) {
-        if ($null -eq $r) { continue }
+        if ($null -eq $r -or (Test-PimGuardChange -Release $r)) { continue }
         if ("$($r.guardId)".Trim().ToLowerInvariant() -ne $id) { continue }
         if ("$($r.scope)".Trim().ToLowerInvariant() -ne $sc) { continue }
         if ("$($r.planHash)".Trim().ToLowerInvariant() -ne $h) { continue }
@@ -502,10 +547,89 @@ function ConvertFrom-PimGuardList {
     return @()
 }
 
+# WORKER-OWN-LIST-1: the server worker holds lists of its own (accounts and groups in the company's own directory). What it holds stands in its own
+# record 'GuardHoldsWorker', and which yes it used in 'GuardReleasesUsed'. The worker never writes the yes itself ('GuardReleases'): the page does, and the
+# engine, which writes there at its tick what the worker used (Sync-PimGuardReleaseUses). The holds of
+# every other run ('GuardHolds') are written by the engine only. The worker's record speaks for the worker's lists and for nothing else. Of a list
+# that is held in both records the one that was seen last counts: a worker beside an earlier engine writes the shared record.
+function Test-PimGuardWorkerScope {
+    <# PURE. Is this hold or yes about a list of the server worker? (guardId + scope) #>
+    param([AllowNull()][object]$Entry)
+    if ($null -eq $Entry) { return $false }
+    return ("$("$($Entry.guardId)".Trim())|$("$($Entry.scope)".Trim())" -in 'engine.disable-guard|HybridAd', 'engine.emergency-unnamed|HybridAd', 'engine.remove-budget|ActiveDirectory', 'engine.remove-budget|ActiveDirectoryServers')
+}
+
+function Test-PimGuardWorkerRecords { <# Does this process write the worker's own records? #> return [bool]((Get-Command Test-PimWorkerOwnRecords -ErrorAction SilentlyContinue) -and (Test-PimWorkerOwnRecords -ConnectionString "$(Get-PimGuardStoreCs)")) }
+
+function Join-PimGuardHolds {
+    <#
+      PURE. The two stored texts -> every hold. The worker's record says something about its own lists only; without that record the shared one has them too.
+      Held in both: the one with the newer lastSeenUtc; one without a time never before one with a time; the same = the worker's. A hold of the shared record
+      that the worker has cleared since ('cleared' in its own record) does not count.
+    #>
+    param([AllowNull()][object]$Shared, [AllowNull()][object]$Own)
+    $s = @(ConvertFrom-PimGuardList -Value $Shared -Prop 'holds')
+    if (-not "$Own".Trim()) { return $s }
+    $key = { param($h) "$("$($h.guardId)".Trim())|$("$($h.scope)".Trim())".ToLowerInvariant() }
+    $ticks = { param($v) $d = ConvertTo-PimGuardUtc $v; if ($d -and $d -le [datetime]::UtcNow.AddHours(1)) { $d.Ticks } else { 0L } }
+    $mine = [ordered]@{}; $off = @{}
+    foreach ($h in @(ConvertFrom-PimGuardList -Value $Own -Prop 'holds')) { if (Test-PimGuardWorkerScope $h) { $mine[(& $key $h)] = $h } }
+    foreach ($c in @(ConvertFrom-PimGuardList -Value $Own -Prop 'cleared')) { if (Test-PimGuardWorkerScope $c) { $off[(& $key $c)] = & $ticks $c.utc } }
+    foreach ($h in @($s | Where-Object { Test-PimGuardWorkerScope $_ })) {
+        $k = & $key $h; $t = & $ticks $h.lastSeenUtc
+        if ($off.ContainsKey($k) -and $t -le $off[$k]) { continue }
+        if (-not $mine.Contains($k) -or $t -gt (& $ticks $mine[$k].lastSeenUtc)) { $mine[$k] = $h }
+    }
+    return @(@($s | Where-Object { -not (Test-PimGuardWorkerScope $_) }) + @($mine.Values))
+}
+
+function Join-PimGuardReleaseUses {
+    <# PURE. The releases, with what the worker used of its own lists: { used = [ { id; utc; by; count } ] }. It never makes a yes valid again, and a release of another list stays as it is.
+       A release until a time that already stands with that use or a later one stays as it is too. #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Releases = @(), [AllowNull()][object]$Used)
+    $u = @{}; foreach ($x in @(ConvertFrom-PimGuardList -Value $Used -Prop 'used')) { if ("$($x.id)") { $u["$($x.id)"] = $x } }
+    foreach ($r in @($Releases)) {
+        if ($null -eq $r) { continue }
+        $x = if ($u.Count) { $u["$($r.id)"] } else { $null }
+        if (-not $x -or -not (Test-PimGuardWorkerScope $r) -or "$($r.status)" -ne 'active') { $r; continue }
+        if ("$($r.mode)" -eq 'until' -and ($last = ConvertTo-PimGuardUtc $r.lastUsedUtc) -and $last -ge (ConvertTo-PimGuardUtc $x.utc)) { $r; continue }
+        $c = [pscustomobject]@{}; foreach ($p in $r.PSObject.Properties) { $c | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value }
+        $at = ConvertTo-PimGuardUtc $x.utc; $at = if ($at) { $at.ToString('o') } else { [datetime]::UtcNow.ToString('o') }
+        foreach ($f in @(@('usedCount', $x.count), @('lastUsedUtc', $at)) + $(if ("$($r.mode)" -ne 'until') { @(@('status', 'consumed'), @('consumedUtc', $at), @('consumedBy', "$($x.by)")) } else { @() })) { $c | Add-Member -NotePropertyName $f[0] -NotePropertyValue $f[1] -Force }
+        $c
+    }
+}
+
+function Sync-PimGuardReleaseUses {
+    <#
+      The engine, at its tick: what the server worker wrote down as used ('GuardReleasesUsed') is also written in 'GuardReleases', so the use
+      stands in both records. Only when nobody changed the list meanwhile (else the next tick), and it never makes a used yes
+      valid again. $true = it wrote. NEVER throws; no record of the worker = nothing to do.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try {
+        $used = "$(Get-PimSqlSettingRaw -ConnectionString $ConnectionString -Name 'GuardReleasesUsed')"
+        if (-not $used.Trim()) { return $false }
+        $text = "$(Get-PimSqlSettingRaw -ConnectionString $ConnectionString -Name 'GuardReleases')"
+        $was = @(ConvertFrom-PimGuardList -Value $text -Prop 'releases')
+        if (-not $was.Count) { return $false }
+        $new = @(Join-PimGuardReleaseUses -Releases $was -Used $used)
+        $says = { param($list) @(foreach ($r in $list) { "$($r.id)|$($r.status)|$((ConvertTo-PimGuardUtc $r.lastUsedUtc).Ticks)" }) -join ' ' }
+        if ((& $says $new) -ceq (& $says $was)) { return $false }
+        $json = ConvertTo-Json -InputObject ([ordered]@{ releases = $new }) -Depth 8 -Compress
+        return [bool][int](Set-PimSqlSettingIfUnchanged -ConnectionString $ConnectionString -Name 'GuardReleases' -NewValueJson $json -ExpectedValueJson $text)
+    } catch { Write-Warning "  [guard] which yes the server worker used was not kept for an earlier version: $($_.Exception.Message)"; return $false }
+}
+
+function ConvertFrom-PimGuardReleaseText {
+    <# The stored releases as everybody has to see them: with what the worker used, and the same yes given twice counted once. THROWS when a configured store fails. #>
+    param([AllowNull()][object]$Text)
+    return @(Complete-PimGuardSameYes -Releases @(Join-PimGuardReleaseUses -Releases @(ConvertFrom-PimGuardList -Value $Text -Prop 'releases') -Used (Get-PimGuardStoreText -Name 'GuardReleasesUsed')))
+}
+
 function Get-PimGuardReleases {
-    <# Every stored release record (raw). @() when there is none or no store. #>
-    $t = $null; try { $t = Get-PimGuardStoreText -Name 'GuardReleases' } catch { return @() }
-    return @(Complete-PimGuardSameYes -Releases @(ConvertFrom-PimGuardList -Value $t -Prop 'releases'))
+    <# Every stored release record. @() when there is none or no store. #>
+    try { return @(ConvertFrom-PimGuardReleaseText -Text (Get-PimGuardStoreText -Name 'GuardReleases')) } catch { return @() }
 }
 
 function Save-PimGuardReleases {
@@ -527,25 +651,34 @@ function Get-PimGuardHolds {
       again for 5 minutes (a hold is a display aid; the release itself is always read fresh by Use-PimGuardRelease).
     #>
     param([switch]$Fresh)
-    if ($global:PIM_GuardReleaseStore -is [hashtable]) { return @(ConvertFrom-PimGuardList -Value $global:PIM_GuardReleaseStore['GuardHolds'] -Prop 'holds') }
+    if ($global:PIM_GuardReleaseStore -is [hashtable]) { return @(Join-PimGuardHolds -Shared $global:PIM_GuardReleaseStore['GuardHolds'] -Own $global:PIM_GuardReleaseStore['GuardHoldsWorker']) }
     $now = [datetime]::UtcNow
     if (-not $Fresh -and $global:PIM_GuardStoreDownUntil -is [datetime] -and $now -lt $global:PIM_GuardStoreDownUntil) { return @() }
     $c = $global:PIM_GuardHoldsCache
-    if (-not $Fresh -and $c -is [hashtable] -and $c['at'] -is [datetime] -and ($now - $c['at']).TotalSeconds -lt 30) { return @(ConvertFrom-PimGuardList -Value $c['text'] -Prop 'holds') }
-    $t = $null
+    if (-not $Fresh -and $c -is [hashtable] -and $c['at'] -is [datetime] -and ($now - $c['at']).TotalSeconds -lt 30) { return @(Join-PimGuardHolds -Shared $c['text'] -Own $c['own']) }
+    $t = $null; $w = $null
     # -Fresh (a writer, or the Manager page) THROWS on a store failure: a writer that read "no holds" from a failed store
     # would overwrite every other hold with its own one.
-    try { $t = Get-PimGuardStoreText -Name 'GuardHolds' } catch { $global:PIM_GuardStoreDownUntil = $now.AddMinutes(5); if ($Fresh) { throw }; return @() }
-    $global:PIM_GuardHoldsCache = @{ at = $now; text = $t }
-    return @(ConvertFrom-PimGuardList -Value $t -Prop 'holds')
+    try { $t = Get-PimGuardStoreText -Name 'GuardHolds'; $w = Get-PimGuardStoreText -Name 'GuardHoldsWorker' } catch { $global:PIM_GuardStoreDownUntil = $now.AddMinutes(5); if ($Fresh) { throw }; return @() }
+    $global:PIM_GuardHoldsCache = @{ at = $now; text = $t; own = $w }
+    return @(Join-PimGuardHolds -Shared $t -Own $w)
 }
 
 function Save-PimGuardHoldList {
-    <# Write the hold list and refresh the cache. THROWS on a store failure (callers catch). #>
+    <#
+      Write the hold list. THROWS on a store failure (callers catch). -Holds is the list as Get-PimGuardHolds gave it, with the change. The worker that has
+      a record of its own writes only that, and notes there which of its lists the shared record holds and it does not (any more); every other run writes
+      the shared list, with what counts now of the worker's lists.
+    #>
     param([AllowNull()][object[]]$Holds)
-    $json = ConvertTo-Json -InputObject ([ordered]@{ holds = @($Holds) }) -Depth 8 -Compress
-    [void](Set-PimGuardStoreText -Name 'GuardHolds' -Json $json)
-    $global:PIM_GuardHoldsCache = @{ at = [datetime]::UtcNow; text = $json }
+    $worker = Test-PimGuardWorkerRecords
+    if ($worker) {
+        $list = @($Holds | Where-Object { Test-PimGuardWorkerScope $_ }); $at = [datetime]::UtcNow.ToString('o')
+        $gone = @(foreach ($h in @(ConvertFrom-PimGuardList -Value (Get-PimGuardStoreText -Name 'GuardHolds') -Prop 'holds')) { if ((Test-PimGuardWorkerScope $h) -and -not (Get-PimGuardHold -Holds $list -GuardId "$($h.guardId)" -Scope "$($h.scope)")) { [ordered]@{ guardId = "$($h.guardId)"; scope = "$($h.scope)"; utc = $at } } })
+        $json = ConvertTo-Json -InputObject $(if ($gone.Count) { [ordered]@{ holds = $list; cleared = $gone } } else { [ordered]@{ holds = $list } }) -Depth 8 -Compress
+    } else { $json = ConvertTo-Json -InputObject ([ordered]@{ holds = @($Holds) }) -Depth 8 -Compress }
+    [void](Set-PimGuardStoreText -Name $(if ($worker) { 'GuardHoldsWorker' } else { 'GuardHolds' }) -Json $json)
+    $global:PIM_GuardHoldsCache = $null
 }
 
 function Get-PimGuardHold {
@@ -563,9 +696,9 @@ function Read-PimGuardHold {
     #>
     param([Parameter(Mandatory)][string]$GuardId, [string]$Scope = '')
     $not = [pscustomobject]@{ read = $false; hold = $null }
-    try { $t = "$(Get-PimGuardStoreText -Name 'GuardHolds')".Trim() } catch { return $not }
-    if ($t) { try { $o = $t | ConvertFrom-Json } catch { return $not }; if ($null -ne $o -and -not $o.PSObject.Properties['holds']) { return $not } }
-    return [pscustomobject]@{ read = $true; hold = (Get-PimGuardHold -Holds @(ConvertFrom-PimGuardList -Value $t -Prop 'holds') -GuardId $GuardId -Scope $Scope) }
+    try { $t = "$(Get-PimGuardStoreText -Name 'GuardHolds')".Trim(); $w = "$(Get-PimGuardStoreText -Name 'GuardHoldsWorker')".Trim() } catch { return $not }
+    foreach ($x in $t, $w) { if ($x) { try { $o = $x | ConvertFrom-Json } catch { return $not }; if ($null -ne $o -and -not $o.PSObject.Properties['holds']) { return $not } } }
+    return [pscustomobject]@{ read = $true; hold = (Get-PimGuardHold -Holds @(Join-PimGuardHolds -Shared $t -Own $w) -GuardId $GuardId -Scope $Scope) }
 }
 
 function Update-PimGuardHoldList {
@@ -698,12 +831,15 @@ function Get-PimLeaverHoldMailPlan {
         state = [pscustomobject][ordered]@{ mailed = @($mailed); sentUtc = $(if ($at) { $at.ToString('o') } else { '' }) } }
 }
 
+function Get-PimLeaverFirstTimeChangeText { <# PURE. Where a SuperAdmin changes that PIM Manager asks first. #> return "Don't want to be asked? A SuperAdmin can change that on Operations > Guards, next to the limit: ""$(Get-PimLeaverFirstTimeLabel)""." }
+
 function Get-PimFirstLookMailWords {
     <#
       PURE. HOLD-SAYS-WHY-1: the words when everybody who waits is an account in the own directory that PIM Manager sees there for the first time.
-      -Reasons: the engine's reason per person. { title; why; todo; fix }. The button is called as on the Guards page.
+      -Reasons: the engine's reason per person. { title; why; todo; fix; change }. The button is called as on the Guards page.
+      -Unread: they wait because the record of the known accounts could not be read; no setting changes that, so change is empty.
     #>
-    param([Parameter(Mandatory)][int]$Count, [AllowEmptyCollection()][string[]]$Reasons = @())
+    param([Parameter(Mandatory)][int]$Count, [AllowEmptyCollection()][string[]]$Reasons = @(), [switch]$Unread)
     $one = $Count -eq 1; $n = if ($one) { 'One admin account' } else { "$((Get-PimLeaverHoldSentence -Count $Count).Split(' ')[0]) admin accounts" }
     $date = @($Reasons | Where-Object { "$_" -match '^(AutoDisableDate|OffboardDate)\b' }).Count
     $off = @($Reasons | Where-Object { "$_" -match '^AccountStatus=Disabled\b' }).Count
@@ -711,9 +847,10 @@ function Get-PimFirstLookMailWords {
     $fix = if ($date -eq $Count) { 'correct the end date in PIM Manager' } elseif ($date) { 'set the admin to Enabled in PIM Manager, or correct the end date' } else { 'set the admin to Enabled in PIM Manager' }
     return [pscustomobject]@{
         title = "$n $is but still on in Active Directory: your yes is needed"
-        why   = "PIM Manager has not switched $(if ($one) { 'it' } else { 'them' }) off yet, because it sees $(if ($one) { 'this account' } else { 'these accounts' }) in your Active Directory for the first time. It asks once, so an update or a new line never switches off somebody who still works with the account."
+        why   = "PIM Manager has not switched $(if ($one) { 'it' } else { 'them' }) off yet, because it $(if ($Unread) { 'could not read which accounts it has seen before' } else { "sees $(if ($one) { 'this account' } else { 'these accounts' }) in your Active Directory for the first time" }). It asks $(if ($Unread) { 'then' } else { 'once' }), so an update or a new line never switches off somebody who still works with the account."
         todo  = "$(if ($one) { 'Is the account' } else { 'Are all these accounts' }) to be disabled? Give a reason and choose ""Release this plan"" on Operations > Guards, and the next run switches $(if ($one) { 'it' } else { 'them' }) off."
         fix   = "Is $(if ($one) { 'it' } else { 'one of them' }) still in use? Then $fix."
+        change = $(if ($Unread) { '' } else { Get-PimLeaverFirstTimeChangeText })
     }
 }
 
@@ -754,22 +891,22 @@ function Send-PimLeaverHoldMail {
         $enc = { param($t) [System.Net.WebUtility]::HtmlEncode("$t") }
         $base = if (Get-Command Get-PimPortalBaseUrl -ErrorAction SilentlyContinue) { "$(Get-PimPortalBaseUrl)" } else { '' }
         $link = if (Get-Command Get-PimGuardLink -ErrorAction SilentlyContinue) { "$(Get-PimGuardLink -Entry @{ guardId = $sum.guardId; outcome = 'halted' } -ManagerUrl $base)" } else { '' }
-        $why = @{}; $first = @{}
+        $why = @{}; $first = @{}; $unread = $false
         if ($Reasons) { foreach ($k in @($Reasons.Keys)) {
             $x = $Reasons[$k]; $there = $x -is [pscustomobject] -and $x.own; $w = Get-PimLeaverHoldReasonText -Reason $(if ($there) { "$($x.reason)" } else { "$x" })
             $who = (("$k".Trim() -split '\|')[-1]).Trim().ToLowerInvariant()
-            if ($there) { $w = (@(($w -replace '^(set to .+)$', '$1 in PIM Manager'), 'still on in Active Directory') | Where-Object { $_ }) -join ', '; if ($x.first) { $first[$who] = "$($x.reason)" } }
+            if ($there) { $w = (@(($w -replace '^(set to .+)$', '$1 in PIM Manager'), 'still on in Active Directory') | Where-Object { $_ }) -join ', '; if ($x.first) { $first[$who] = "$($x.reason)"; if ($x.unread) { $unread = $true } } }
             if ($w) { $why[$who] = $w } } }
         # everybody in the list waits for the first look = the mail says that first; else the words of the limit, and what is different for some
-        $fl = if ($Limit -le 0 -and $first.Count -and -not @($sum.names | Where-Object { -not $first.ContainsKey("$_") }).Count) { Get-PimFirstLookMailWords -Count $sum.count -Reasons @($first.Values) } else { $null }
+        $fl = if ($Limit -le 0 -and $first.Count -and -not @($sum.names | Where-Object { -not $first.ContainsKey("$_") }).Count) { Get-PimFirstLookMailWords -Count $sum.count -Reasons @($first.Values) -Unread:$unread } else { $null }
         if ($fl) { $say = $fl.title }
         $shown = @($sum.names | Select-Object -First 25 | ForEach-Object { & $enc $(if ($why.ContainsKey("$_")) { "$_ ($($why["$_"]))" } else { "$_" }) })
         $list = ($shown -join '<br>') + $(if ($sum.count -gt $shown.Count) { "<br>and $($sum.count - $shown.Count) more" } else { '' })
         $one = ($sum.count -eq 1)
         $detail = "$list<br><br>" + $(if ($Limit -gt 0) { "PIM Manager stops when one run would take out more than $Limit $(if ($Limit -eq 1) { 'person' } else { 'people' }), so a mistake in a list can never lock many people out at once. " } else { '' }) +
-                  $(if ($first.Count) { "Seen in your Active Directory for the first time, so PIM Manager asks once before it switches them off there: $(& $enc (@($first.Keys | Sort-Object | Select-Object -First 25) -join ', ')). " } else { '' }) +
+                  $(if ($first.Count) { "$(if ($unread) { 'PIM Manager could not read which accounts it has seen before, so it asks' } else { 'Seen in your Active Directory for the first time, so PIM Manager asks once' }) before it switches them off there: $(& $enc (@($first.Keys | Sort-Object | Select-Object -First 25) -join ', ')). $(if (-not $unread) { "$(& $enc (Get-PimLeaverFirstTimeChangeText)) " })" } else { '' }) +
                   $(if ($one) { 'Check the name. If this admin should be disabled, release the list. If not, correct this admin first.' } else { 'Check the names. If all of them should be disabled, release the list. If one is wrong, correct that admin first.' })
-        if ($fl) { $detail = "$($fl.why)<br><br>$list<br><br>$(& $enc $fl.todo)<br>$($fl.fix)" }
+        if ($fl) { $detail = "$($fl.why)<br><br>$list<br><br>$(& $enc $fl.todo)<br>$($fl.fix)$(if ($fl.change) { "<br>$(& $enc $fl.change)" })" }
         $act = if ($link) { "Release it here: <a href=`"$(& $enc $link)`">$(& $enc $link)</a>" } else { 'Release it in PIM Manager, under Operations &gt; Guards.' }
         $sa = if (Get-Command Get-PimPendingReminderSuperAdmins -ErrorAction SilentlyContinue) { @(Get-PimPendingReminderSuperAdmins | Where-Object { "$_" -match '@' -and (-not (Get-Command Test-PimCustomerRecipient -ErrorAction SilentlyContinue) -or (Test-PimCustomerRecipient $_)) }) } else { @() }
         $r = Send-PimSafetyAlert -Title $say -Headline "$say." -Detail $detail -Action $act -Tab 'guards' -DebounceMinutes 0 -SwallowScope 'leaver-hold-mail' -AlsoTo $sa `
@@ -791,14 +928,17 @@ function Use-PimGuardRelease {
     try {
         for ($try = 0; $try -lt 3; $try++) {
             $text = Get-PimGuardStoreText -Name 'GuardReleases'
-            $all = @(Complete-PimGuardSameYes -Releases @(ConvertFrom-PimGuardList -Value $text -Prop 'releases'))   # the same yes given twice counts once
+            $usedText = Get-PimGuardStoreText -Name 'GuardReleasesUsed'
+            $all = @(Complete-PimGuardSameYes -Releases @(Join-PimGuardReleaseUses -Releases @(ConvertFrom-PimGuardList -Value $text -Prop 'releases') -Used $usedText))   # the same yes given twice counts once
             $rel = Find-PimGuardRelease -Releases $all -GuardId $GuardId -Scope $Scope -PlanHash $PlanHash -NowUtc $NowUtc
             if (-not $rel) { return $null }
             if (-not (Test-PimGuardReleaseCovers -Release $rel -Requested $Requested)) { return $null }
             if ($LookOnly) { return $rel }
             $now = $NowUtc.ToUniversalTime().ToString('o')
             $used = 0; [void][int]::TryParse("$($rel.usedCount)", [ref]$used)
+            $worker = Test-PimGuardWorkerRecords
             $new = foreach ($r in $all) {
+                if ($worker) { break }   # it writes only that it used this yes (below)
                 if ("$($r.id)" -eq "$($rel.id)") {
                     $c = [pscustomobject]@{}; foreach ($p in $r.PSObject.Properties) { $c | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value }
                     if (-not $c.PSObject.Properties['usedCount']) { $c | Add-Member -NotePropertyName usedCount -NotePropertyValue 0 }
@@ -810,9 +950,15 @@ function Use-PimGuardRelease {
                     $c
                 } else { $r }
             }
-            $new = @(Complete-PimGuardSameYes -Releases @($new))
-            $json = ConvertTo-Json -InputObject ([ordered]@{ releases = @($new) }) -Depth 8 -Compress
-            $w = Set-PimGuardStoreText -Name 'GuardReleases' -Json $json -Expected $text -Cas
+            if ($worker) {
+                $was = @(ConvertFrom-PimGuardList -Value $usedText -Prop 'used' | Where-Object { "$($_.id)" -and "$($_.id)" -ne "$($rel.id)" } | Select-Object -Last 199)
+                $json = ConvertTo-Json -InputObject ([ordered]@{ used = @($was + @([ordered]@{ id = "$($rel.id)"; utc = $now; by = "engine $RunKind".Trim(); count = $used + 1 })) }) -Depth 4 -Compress
+                $w = Set-PimGuardStoreText -Name 'GuardReleasesUsed' -Json $json -Expected $usedText -Cas
+            } else {
+                $new = @(Complete-PimGuardSameYes -Releases @($new))
+                $json = ConvertTo-Json -InputObject ([ordered]@{ releases = @($new) }) -Depth 8 -Compress
+                $w = Set-PimGuardStoreText -Name 'GuardReleases' -Json $json -Expected $text -Cas
+            }
             if ([int]$w -ne 1) { continue }   # another run changed the list: read again
             try {
                 if (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) {
@@ -1067,13 +1213,14 @@ function Get-PimGuardApprovalState {
 }
 
 function Approve-PimGuardApproval {
-    <# PURE. The second person approves a PENDING approval (the setting 'GuardReleaseSecondPerson' is ON). THROWS: not a
-       SuperAdmin, the same person, not pending (or expired). #>
-    param([Parameter(Mandatory)][object]$Approval, [Parameter(Mandatory)][string]$By, [string]$Role = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    <# PURE. The second person approves a PENDING approval (the setting 'GuardReleaseSecondPerson' is ON). -AskerStop: as for a release.
+       THROWS: not a SuperAdmin, the same person, not pending (or expired), -AskerStop. #>
+    param([Parameter(Mandatory)][object]$Approval, [Parameter(Mandatory)][string]$By, [string]$Role = '', [datetime]$NowUtc = [datetime]::UtcNow, [string]$AskerStop = '')
     if (-not (Test-PimGuardSuperAdminRole -Role $Role)) { throw 'REFUSED -- only a SuperAdmin may approve what a guard stops.' }
     if (Test-PimSamePerson -A $By -B "$($Approval.approvedBy)") { throw 'REFUSED -- the second person must be a different SuperAdmin than the one who approved it first.' }
     $st = Get-PimGuardApprovalState -Approval $Approval -NowUtc $NowUtc
     if ($st -ne 'pending') { throw "REFUSED -- the approval is $st, not waiting for a second person." }
+    if ($AskerStop) { throw "REFUSED -- $AskerStop" }
     $r = [pscustomobject]@{}; foreach ($p in $Approval.PSObject.Properties) { $r | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value }
     foreach ($n in 'secondBy', 'secondUtc') { if (-not $r.PSObject.Properties[$n]) { $r | Add-Member -NotePropertyName $n -NotePropertyValue '' } }
     $r.status = 'active'; $r.secondBy = "$By".Trim(); $r.secondUtc = $NowUtc.ToUniversalTime().ToString('o')
@@ -1329,6 +1476,33 @@ function Test-PimGuardReleaseSecondPersonOn {
     } catch { return $true }
 }
 
+# ---- LEAVER-FIRST-TIME-AUTO-1: ACCOUNTS IN THE OWN ACTIVE DIRECTORY THAT ARE SEEN THERE FOR THE FIRST TIME AND SHOULD BE OFF ----------
+function Get-PimLeaverFirstTimeSettingName { <# PURE. LITERAL. { choice = ask | auto; by; atUtc } #> return 'GuardLeaverFirstTime' }
+
+function Get-PimLeaverFirstTimeLabel { <# PURE. LITERAL. What the setting is called on the Guards page (the mail points to it). #> return 'Accounts in your own Active Directory that should already be off' }
+
+function Get-PimLeaverFirstTimeState {
+    <# The setting: @{ choice = 'ask' | 'auto'; known; by; atUtc }. 'auto' only when exactly that word was read; missing, unknown or not readable = 'ask'. NEVER throws. #>
+    $r = [pscustomobject]@{ choice = 'ask'; known = $true; by = ''; atUtc = '' }
+    try {
+        $t = Get-PimGuardStoreText -Name (Get-PimLeaverFirstTimeSettingName)
+        if (-not "$t".Trim()) { return $r }
+        $o = "$t" | ConvertFrom-Json -ErrorAction Stop
+        if ($o -isnot [pscustomobject]) { return $r }
+        if ($o.choice -is [string] -and $o.choice -ceq 'auto') { $r.choice = 'auto' }
+        $r.by = "$($o.by)"; $at = ConvertTo-PimGuardUtc $o.atUtc; if ($at) { $r.atUtc = $at.ToString('o') }
+    } catch { $r.choice = 'ask'; $r.known = $false }
+    return $r
+}
+
+function Test-PimLeaverFirstTimeHold {
+    <# PURE. Is this hold there only because the accounts are seen for the first time? Asked of the fingerprint of its list, which has the reason in it. A hold
+       because of the limit, because the known accounts could not be read, or of another guard = no: a lasting yes would switch the protection itself off. #>
+    param([AllowNull()][object]$Hold)
+    if ($null -eq $Hold -or "$($Hold.guardId)".Trim() -ine 'engine.disable-guard' -or "$($Hold.scope)".Trim() -ine 'HybridAd' -or -not @($Hold.items).Count) { return $false }
+    return ("$($Hold.planHash)".Trim() -ieq (Get-PimGuardPlanHash -GuardId 'engine.disable-guard' -Scope 'HybridAd' -Keys @(@($Hold.items) + 'basis|first')))
+}
+
 function Get-PimGuardsView {
     <#
       PURE. The Guards page model: every catalog guard with its state (clear / holding), what it holds now (the holds of
@@ -1354,6 +1528,7 @@ function Get-PimGuardsView {
         $id = $g.guardId
         $isNever = ($id -in $never)
         $hs = @(@($Holds) | Where-Object { $_ -and "$($_.guardId)".Trim().ToLowerInvariant() -eq $id })
+        foreach ($x in $hs) { if (Test-PimLeaverFirstTimeHold -Hold $x) { $x | Add-Member -NotePropertyName firstTime -NotePropertyValue $true -Force } }   # the page offers "Always" there
         $tr = @(@($Trips) | Where-Object { $_ -and ("$($_.guardId)" -eq $id -or "$($_.guardId)".StartsWith("$id.")) })
         $last = @($tr | Sort-Object { Get-PimTimeSortKey $_.lastSeenUtc } -Descending | Select-Object -First 1)
         $lastUtc = if ($last.Count) { "$($last[0].lastSeenUtc)" } else { '' }

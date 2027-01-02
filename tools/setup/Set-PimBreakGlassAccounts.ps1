@@ -119,7 +119,8 @@ function Invoke-PimBreakGlassAccountsSetup {
     $out = [ordered]@{ ok = $false; stored = $false; whatIf = [bool]$WhatIfOnly; before = @($state.accounts); accounts = @($new)
                        added = @($diff.added); removed = @($diff.removed); changed = [bool]$diff.changed; openRequest = $openNote }
     if ($WhatIfOnly) { $out.ok = $true; return [pscustomobject]$out }
-    if (-not $diff.changed) { $out.ok = $true; return [pscustomobject]$out }
+    # EMERGENCY-UNNAMED-1: an empty list that is not on record as empty is written, so that it is
+    if (-not $diff.changed -and -not (-not $new.Count -and "$($state.listState)" -eq 'unknown')) { $out.ok = $true; return [pscustomobject]$out }
 
     # 3. Write -- compare-and-set against the list just read, audited as 'setup'.
     [void](Set-PimBreakGlassAccountList -ConnectionString $ConnectionString -Accounts $new -ExpectedSnapshotHash $state.hash `

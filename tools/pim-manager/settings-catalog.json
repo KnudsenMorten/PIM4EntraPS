@@ -2354,7 +2354,7 @@
     {
       "key": "DepartmentOwnersGetReader",
       "label": "Give new department owners Reader access (their normal account)",
-      "where": "Access > Departments & owners (also Get Started > Departments & owners)",
+      "where": "Reviews & controls > Departments & owners (also Get Started > Departments & owners)",
       "route": "/api/settings/department-owners-reader",
       "type": "boolean",
       "default": "On",
@@ -3028,18 +3028,46 @@
         "off": {
           "tone": "lessSafe",
           "title": "Let one SuperAdmin release a hold alone?",
-          "body": "When off, one SuperAdmin can release a held run alone, after giving a reason.",
+          "body": "When off, one SuperAdmin can release a held run alone, after giving a reason. If there is another SuperAdmin, that person must approve this change first.",
           "note": "Note: this removes the second-person check on large removals."
         }
       },
       "info": {
         "what": "Whether releasing a safety guard needs a second SuperAdmin. A release lets one held engine plan through for one run or until a time (at most 24 hours) -- for example more removals than the per-run removal budget, or more account disables than the circuit breaker allows.",
-        "enabled": "When on: a new release is created as pending. The engine will not use it until a different SuperAdmin approves it on the Guards page. The person who created it cannot approve it. The same holds for an approval of removals given in the commit popup: the engine uses it only after a different SuperAdmin approved it on the Guards page. If the setting cannot be read, PIM Manager treats it as on.",
+        "enabled": "When on: a new release is created as pending. The engine will not use it until a different SuperAdmin approves it on the Guards page. The person who created it cannot approve it. The same holds for an approval of removals given in the commit popup: the engine uses it only after a different SuperAdmin approved it on the Guards page. A higher limit, and switching accounts off without asking, wait for that second SuperAdmin too. If the setting cannot be read, PIM Manager treats it as on.",
         "disabled": "When off (the default): one SuperAdmin with a reason of at least 10 characters releases a guard alone, and the next matching engine run may use it.",
-        "risk": "Off means a single SuperAdmin can let the engine remove or disable more than the guards normally allow in one run. The switch itself can be turned off by one SuperAdmin. Releases are always audited and bound to the exact plan; a changed plan is held again. Reversible at any time; a release already pending stays pending.",
+        "risk": "Off means a single SuperAdmin can let the engine remove or disable more than the guards normally allow in one run. Switching it off needs a second SuperAdmin too. Only when nobody else who can sign in was SuperAdmin in the last 72 hours, one may do it alone: the audit history says so and the alert recipients get a mail. Releases are always audited and bound to the exact plan; a changed plan is held again. Reversible at any time; a release already pending stays pending.",
         "requires": "SuperAdmin to change it. Free (Community) and Pro. Needs at least two SuperAdmins when on.",
         "recommended": "On, when you have two or more SuperAdmins: a release can remove access at scale, so it deserves a second pair of eyes.",
         "docUrl": "https://invardia.com/docs/pim/settings/GuardReleaseSecondPerson/"
+      }
+    },
+    {
+      "key": "GuardLeaverFirstTime",
+      "label": "Accounts in your own Active Directory that should already be off",
+      "where": "Operations > Guards",
+      "route": "/api/settings/guard-leaver-first-time",
+      "type": "choice",
+      "default": "Ask a SuperAdmin first",
+      "feature": "safety-brake",
+      "confirmOn": true,
+      "confirmOff": false,
+      "confirm": {
+        "on": {
+          "tone": "lessSafe",
+          "title": "Let these accounts be switched off without asking?",
+          "body": "From the next run, PIM Manager switches off accounts in your Active Directory that should already be off, without asking a SuperAdmin first.",
+          "note": "Note: the limit per run and the emergency accounts still count."
+        }
+      },
+      "info": {
+        "what": "What PIM Manager does with an account in your own Active Directory that it sees there for the first time, and that should already be off: its line says Disabled or Removed, or its last day has passed.",
+        "enabled": "When set to 'Switch them off without asking': these accounts are switched off in the next run, like accounts PIM Manager already knows. More accounts than the limit per run still wait for a SuperAdmin. Emergency accounts are never switched off. When PIM Manager can't read which accounts it has seen before, it still asks.",
+        "disabled": "At 'Ask a SuperAdmin first' (the default): the accounts stay on and wait here until a SuperAdmin releases the list. The SuperAdmins get a mail. If the setting can't be read, PIM Manager asks first.",
+        "risk": "Without asking, a wrong line can switch off an account that somebody still uses. Accounts are never deleted: set the line to Enabled and the account is switched on again. Reversible at any time; the next run uses the new choice.",
+        "requires": "SuperAdmin to change it. When 'Second person for a release' is on, a second SuperAdmin must approve 'Switch them off without asking'. Free (Community) and Pro. A server in your network that runs the PIM Manager worker for Active Directory, on this version or later; an older one goes on asking.",
+        "recommended": "Ask first until you have checked the first list. Then switch them off without asking, if you want future accounts to go off by themselves.",
+        "docUrl": "https://invardia.com/docs/pim/settings/GuardLeaverFirstTime/"
       }
     },
     {
@@ -3058,7 +3086,7 @@
         "enabled": "When set: a commit that takes more rows than this out of one list is not saved. The commit popup shows the rows and the two numbers. An Admin reads that a SuperAdmin must approve; a SuperAdmin gets an Approve button and must give a reason. The approval covers exactly the rows shown and is recorded with who, when, why and every row.",
         "disabled": "At the default: 25 rows. The check itself cannot be switched off.",
         "risk": "A higher number lets an Admin remove more rows of a list in one commit without a second pair of eyes. A lower number asks a SuperAdmin more often. The number can only be set from 5 to 200; a stored value outside that range is ignored and 25 applies. Reversible at any time.",
-        "requires": "SuperAdmin to change it, on Operations > Guards. Free (Community) and Pro.",
+        "requires": "SuperAdmin to change it, on Operations > Guards. When 'Second person for a release' is on, a second SuperAdmin must approve a higher limit. Free (Community) and Pro.",
         "recommended": "Keep 25 unless routine clean-ups in your lists are larger. Raise it for a planned bulk change rather than permanently, or let a SuperAdmin approve that one commit.",
         "docUrl": "https://invardia.com/docs/pim/settings/GuardLimits.CommitRemoval/"
       }
@@ -3079,7 +3107,7 @@
         "enabled": "When set: up to this many removals per scope are applied by a run without asking. More than this needs a SuperAdmin's approval of the exact list: in the commit popup when the removals are committed (the run then applies exactly those items, whatever their number), or on Operations > Guards for a list a run already holds. Anything that is not in the approved list is still held.",
         "disabled": "At the default: 5 removals per scope per run. The guard itself cannot be switched off.",
         "risk": "A higher number lets one run remove more access without anyone approving the list: a wrong bulk edit or a bad read does more damage before it is noticed. The number can only be set from 1 to 25; a stored value outside that range is ignored and 5 applies. Reversible at any time.",
-        "requires": "SuperAdmin to change it, on Operations > Guards. Free (Community) and Pro.",
+        "requires": "SuperAdmin to change it, on Operations > Guards. When 'Second person for a release' is on, a second SuperAdmin must approve a higher limit. Free (Community) and Pro.",
         "recommended": "Keep 5. For a planned clean-up, let a SuperAdmin approve that list when it is committed instead of raising the limit for every run.",
         "docUrl": "https://invardia.com/docs/pim/settings/GuardLimits.RemoveBudget/"
       }
@@ -3100,7 +3128,7 @@
         "enabled": "When set: up to this many accounts are disabled by a run when their rows say so. More than this is held until a SuperAdmin releases exactly that list of accounts on Operations > Guards, for one run. Break-glass accounts are never disabled, whatever this number is.",
         "disabled": "At the default: 3 accounts per run. The breaker itself cannot be switched off.",
         "risk": "A higher number lets one run lock more administrators out before anyone has looked at the list. The number can only be set from 1 to 25; a stored value outside that range is ignored and 3 applies. Reversible at any time.",
-        "requires": "SuperAdmin to change it, on Operations > Guards. Free (Community) and Pro.",
+        "requires": "SuperAdmin to change it, on Operations > Guards. When 'Second person for a release' is on, a second SuperAdmin must approve a higher limit. Free (Community) and Pro.",
         "recommended": "Keep 3: a real offboarding is a few accounts. For a larger one, release that exact list once instead of raising the limit.",
         "docUrl": "https://invardia.com/docs/pim/settings/GuardLimits.DisableBreaker/"
       }
@@ -3121,7 +3149,7 @@
         "enabled": "When set: a revoke of up to this many assignments goes ahead after the usual confirmation. For a larger batch the person types the number, and PIM Manager counts again when it is saved: another number or a changed list is asked again. When a second person must approve, another person with permission over the assignments (their scope and level), or a SuperAdmin, approves it.",
         "disabled": "At the default: 5 assignments in one batch. The check itself cannot be switched off.",
         "risk": "A higher number lets one person revoke more access in one batch with a single click. The number can only be set from 1 to 25; a stored value outside that range is ignored and 5 applies. Reversible at any time.",
-        "requires": "SuperAdmin to change it, on Operations > Guards. Free (Community) and Pro.",
+        "requires": "SuperAdmin to change it, on Operations > Guards. When 'Second person for a release' is on, a second SuperAdmin must approve a higher limit. Free (Community) and Pro.",
         "recommended": "Keep 5. For a planned larger revoke, confirm that one batch instead of raising the limit.",
         "docUrl": "https://invardia.com/docs/pim/settings/GuardLimits.BulkRevoke/"
       }
@@ -3142,7 +3170,7 @@
         "enabled": "When set: up to this many approved account deletes are carried out per run; the others wait for the next run. Break-glass accounts are never deleted, whatever this number is.",
         "disabled": "At the default: 5 account deletes per run. The limit itself cannot be switched off.",
         "risk": "A higher number deletes more accounts in one run. A deleted account can be restored from the directory's deleted users for 30 days. The number can only be set from 1 to 25; a stored value outside that range is ignored and 5 applies. Reversible at any time.",
-        "requires": "SuperAdmin to change it, on Operations > Guards. Free (Community) and Pro.",
+        "requires": "SuperAdmin to change it, on Operations > Guards. When 'Second person for a release' is on, a second SuperAdmin must approve a higher limit. Free (Community) and Pro.",
         "recommended": "Keep 5.",
         "docUrl": "https://invardia.com/docs/pim/settings/GuardLimits.AdminDelete/"
       }

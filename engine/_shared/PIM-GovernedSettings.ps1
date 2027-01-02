@@ -558,9 +558,10 @@ function Initialize-PimGovernedSettingStore {
 
 function Read-PimGovernedSettingRows {
     <# The stored rows of this install: hashtable Key -> ValueJson text ($null for a row with no value). THROWS when the store cannot be read. -Query { param($sql, $params) } is the test seam. #>
-    param([AllowEmptyString()][string]$ConnectionString = '', [scriptblock]$Query = $null)
+    param([AllowEmptyString()][string]$ConnectionString = '', [scriptblock]$Query = $null, [ValidateSet('pim.Setting', 'pim.vw_WorkerGoverned')][string]$From = 'pim.Setting')
     $sql = 'SELECT [Key], ValueJson FROM pim.Setting WHERE Scope = @s AND ScopeId = @sid;'
     $p = @{ s = (Get-PimGovernedSettingScope); sid = (Get-PimGovernedSettingScopeId) }
+    if ($From -ne 'pim.Setting') { $sql = 'SELECT [Key], ValueJson FROM pim.vw_WorkerGoverned;'; $p = @{} }   # the view has only this installation's
     $rows = if ($Query) { @(& $Query $sql $p) } else { @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql $sql -Parameters $p) }
     $out = @{}
     foreach ($r in $rows) { if ($null -ne $r) { $out["$($r.Key)"] = $(if ($null -eq $r.ValueJson -or $r.ValueJson -is [System.DBNull]) { $null } else { "$($r.ValueJson)" }) } }
@@ -593,7 +594,14 @@ function Update-PimGovernedSettingCache {
     $c = @{ ok = $false; rows = @{}; atUtc = [datetime]::UtcNow; error = ''; absent = $false }
     try {
         if (-not $Query -and -not "$ConnectionString".Trim()) { throw 'no store connection' }
-        $c.rows = Read-PimGovernedSettingRows -ConnectionString $ConnectionString -Query $Query
+        try { $c.rows = Read-PimGovernedSettingRows -ConnectionString $ConnectionString -Query $Query }
+        catch {
+            # WORKER-OWN-LIST-1: the server worker has no right on the table; it reads the few settings it goes by through its view
+            if ("$($_.Exception.Message)" -notmatch 'permission was denied' -or -not (Get-Command Get-PimWorkerGovernedNames -ErrorAction SilentlyContinue) -or "$env:PIM_SCHED_INSTANCE".Trim() -notlike 'hybrid*') { throw }
+            $first = $_
+            try { $c.rows = Read-PimGovernedSettingRows -ConnectionString $ConnectionString -Query $Query -From 'pim.vw_WorkerGoverned'; $c['only'] = @(Get-PimWorkerGovernedNames) }
+            catch { throw $first }   # the view is not there yet, or not for this identity: as before
+        }
         $c.ok = $true
     } catch {
         $c.error = ((("$($_.Exception.Message)") -split "`n")[0]).Trim()
@@ -661,6 +669,7 @@ function Get-PimGovernedSettingState {
     $c = $global:PIM_GovernedSettings
     if (-not ($c -is [System.Collections.IDictionary])) { return (& $mk $d.default 'default' $false '') }   # no store read in this process
     if (-not [bool]$c['ok']) { return (& $mk (Get-PimGovernedSettingOwnStricter -Definition $d) 'failsafe' $false "the store could not be read: $($c['error'])") }
+    if ($c['only'] -and @($c['only']) -notcontains "$($d.key)") { return (& $mk $d.failSafe 'failsafe' $false 'this setting is not among what the server worker reads') }
     $rows = $c['rows']
     if (-not ($rows -is [System.Collections.IDictionary]) -or -not $rows.Contains("$($d.key)")) { return (& $mk $d.default 'default' $false '') }
     $sv = ConvertFrom-PimGovernedSettingJson -Definition $d -Json $rows["$($d.key)"]

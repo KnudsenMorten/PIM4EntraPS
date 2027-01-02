@@ -1687,9 +1687,9 @@
           "rows": [
             [
               "New-HybridWorkerHost.ps1",
-              "Build the Azure side of the hybrid worker server: its own resource group, network, deny-all firewall, outbound gateway and Windows virtual machine. For a server of your own (Azure Arc) it checks the machine and builds nothing",
+              "Build the Azure side of the hybrid worker server: its own resource group, network, deny-all firewall and Windows virtual machine, without an outbound gateway. For a server of your own (Azure Arc) it checks the machine and builds nothing",
               "Contributor on the worker's subscription; Network Contributor on every network it peers with; SQL Server Contributor on the SQL server. For an Arc server: Reader on the machine",
-              "The resource group, the network with its firewall rules (nothing may connect in), the outbound gateway, the peerings, the virtual machine without a public address, and one network rule on the SQL server; for a private database also the links to its DNS zone",
+              "The resource group, the network with its firewall rules (nothing may connect in), the peerings, the virtual machine without a public address, and one network rule on the SQL server; for a private database also the links to its DNS zone",
               "-WhatIf"
             ],
             [
@@ -1701,9 +1701,9 @@
             ],
             [
               "Set-HybridWorkerHostEgress.ps1",
-              "Put the server's outbound traffic behind an outbound gateway and make sure the server has no public address of its own",
-              "Network Contributor on the worker's resource group",
-              "The outbound gateway with its address, the server's network card (a public address on it is taken off) and the subnet's outbound setting",
+              "Take the server's outbound gateway away, test the way out from the server and put everything back when the test fails; or only test the way out",
+              "Network Contributor and Virtual Machine Contributor on the worker's resource group",
+              "The subnet's way out, the server's network card (a public address on it is taken off), one stop and start of the server and a record on it; the outbound gateway and its address only when you ask for that",
               "-WhatIf"
             ],
             [

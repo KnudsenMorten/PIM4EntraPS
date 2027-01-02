@@ -79,7 +79,7 @@ function Get-PimMailCountText {
 
 function Get-PimMailReasonKind {
     <#
-      PURE. MAIL-REASON-SAID-1. The reason text of a mail that did not go out -> no-sender | off | off-on-purpose | nobody | refused | unknown.
+      PURE. MAIL-REASON-SAID-1. The reason text of a mail that did not go out -> no-sender | off | off-on-purpose | nobody | other-account | refused | unknown.
       Keep in step with the reasons of Send-PimNotifyMail, Send-PimSmtpMail and Send-PimJobAlertViaNotify; any other text is unknown.
     #>
     param([AllowEmptyString()][string]$Reason = '')
@@ -87,6 +87,7 @@ function Get-PimMailReasonKind {
     if ($t -match '^mail is switched off on purpose') { return 'off-on-purpose' }
     if ($t -in @('email kill switch on', 'email feature disabled')) { return 'off' }
     if ($t -eq 'no sender' -or $t -match '^(no From address: |the SMTP relay is not configured correctly|the SMTP relay password )' -or $t -match '^not sent: .*Get Started > Mail sender shows the fix') { return 'no-sender' }
+    if ($t -eq 'the address belongs to another account now') { return 'other-account' }
     if ($t -in @('nobody is set to receive alerts', 'no recipient', 'recipient not on allowlist')) { return 'nobody' }
     if ($t -match '^(mail send DENIED as |SMTP relay .+ refused or failed: )' -or $t -match '\b(HTTP|Graph) ?[45]\d\d\b') { return 'refused' }
     return 'unknown'
@@ -102,6 +103,7 @@ function Get-PimMailWarning {
         'no-sender' { @('No working mail sender is set up. An administrator sets it up in PIM Manager: Get Started > Mail sender.', $true) }
         'off'       { @('Sending mail is switched off. An administrator can switch it on in PIM Manager: Settings > Mail & alerting.', $true) }
         'nobody'    { @('Nobody is set to receive it, or the address is not on the list of allowed addresses. An administrator sets this in PIM Manager: Settings > Mail & alerting.', $true) }
+        'other-account' { @('The address of an owner belongs to another account now than when that owner was chosen. An administrator confirms the owner in PIM Manager: Reviews & controls > Departments & owners.', $true) }
         'refused'   { @('The mail service refused it or could not be reached.', $false) }
         default     { @('The reason is not known. The job''s own text in PIM Manager can say more.', $false) }
     }

@@ -338,7 +338,7 @@ function Get-PimTemplateFilePlan {
             }
             if ($diff.Count) {
                 $chRows.Add([ordered]@{ key = $k; row = $newRow; before = $stMap; columns = @($diff.ToArray()) })
-                $chg.Add([ordered]@{ key = $k; op = 'modify'; row = $newRow; before = $stMap })
+                $chg.Add([ordered]@{ key = $k; op = 'modify'; row = $newRow; before = $stMap; fields = @('*') })
             } else { $unch++ }
         }
         $entry.change = @($chRows.ToArray()); $entry.unchanged = $unch; $entry.left = @($leftRows.ToArray())

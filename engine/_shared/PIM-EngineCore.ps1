@@ -529,6 +529,27 @@ function Select-PimDriftPrefixedRemovals {
     return [pscustomobject]@{ keep = $keep.ToArray(); listed = $listed; leftOut = $out }
 }
 
+function Get-PimWholeSaves {
+    <#
+      ONE-SAVE-1. The saves of more than one list that the history holds, as @{ floor; ids = @{ commit id = $true } }. An area of the engine
+      reads several lists, one after the other: when a new one of these came in while it was reading, it may have read one list from
+      before the save and another one from after it (Invoke-PimEngineScope then reads again). -Floor = the value of the first call.
+      $null = there is no database or no history to ask.
+    #>
+    param([AllowNull()][object]$Floor = $null)
+    if (-not (Get-Command Invoke-PimSqlQuery -ErrorAction SilentlyContinue)) { return $null }
+    $cs = if ($global:PIM_EngineSqlCs) { $global:PIM_EngineSqlCs } elseif ($global:PIM_SqlConnectionString) { $global:PIM_SqlConnectionString }
+          elseif ((Get-Command Get-PimSqlConnectionString -ErrorAction SilentlyContinue) -and ($global:PIM_SqlServer -or $global:PIM_SqlConnStringVault)) { Get-PimSqlConnectionString } else { $null }
+    if (-not $cs) { return $null }
+    try {
+        # a save that takes long has lower numbers than one that was quicker: look back a good way
+        if ($null -eq $Floor) { $Floor = [long](@(Invoke-PimSqlQuery -ConnectionString $cs -Sql "IF OBJECT_ID('pim.CommitJournal') IS NOT NULL SELECT ISNULL(MAX(Id), 0) AS N FROM pim.CommitJournal ELSE SELECT CAST(-1 AS BIGINT) AS N")[0].N) - 5000 }
+        $ids = @{}
+        foreach ($r in @(Invoke-PimSqlQuery -ConnectionString $cs -Parameters @{ f = [long]$Floor } -Sql "IF OBJECT_ID('pim.CommitJournal') IS NOT NULL SELECT CommitId FROM pim.CommitJournal WHERE Id > @f GROUP BY CommitId HAVING COUNT(DISTINCT Entity) > 1")) { if ($null -ne $r) { $ids["$($r.CommitId)"] = $true } }
+        return @{ floor = [long]$Floor; ids = $ids }
+    } catch { Write-Verbose "  [engine] the history could not be asked for saves of several lists: $($_.Exception.Message)"; return $null }
+}
+
 function Get-PimDesiredRowsFromStore {
     # DESIRED comes from SQL (pim.Rows) when the SQL store is active, else in-memory
     # ($global:PIM_DesiredRows[$entity]) for tests/offline.
@@ -1071,7 +1092,9 @@ function Invoke-PimEngineScope {
     $Context['__pimLiveFindings'] = New-Object System.Collections.Generic.List[object]
     # REQ-WHATIF (77.1): a policy provider prints its current -> new impact report on EVERY WhatIf run that would
     # change something, not only when the breaker holds -- so a WhatIf (drift snapshot, -WhatIf run) previews it.
-    $Context['__pimWhatIf'] = [bool]$WhatIf
+    $Context['__pimWhatIf'] = [bool]$WhatIf; $global:PIM_EngineWhatIf = [bool]$WhatIf
+    # EMERGENCY-UNNAMED-1: once per run, before the list is used: is it on record in this database whether an emergency account is named?
+    if (-not $Context['__pimEmergencyLooked'] -and (Get-Command Confirm-PimEmergencyListRecord -ErrorAction SilentlyContinue)) { $Context['__pimEmergencyLooked'] = $true; Confirm-PimEmergencyListRecord -NoWrite:([bool]$WhatIf) }
     # EMERGENCY-EVERY-ROAD-1: who the emergency accounts are now, and their account ids remembered, before anything is read or
     # changed -- also in a run with nothing to remove, so that another name at Microsoft later on changes nothing.
     if (Get-Command Update-PimBreakGlassAccountIds -ErrorAction SilentlyContinue) { try { [void](Update-PimBreakGlassAccountIds -NoWrite:([bool]$WhatIf)) } catch { Write-Warning "  [engine] ${Scope}: the emergency accounts were not looked up ($($_.Exception.Message)); it is done again before a removal" } }
@@ -1111,7 +1134,24 @@ function Invoke-PimEngineScope {
             ok=$false; notChecked=$true; error=$__grw; detail="${Scope}: $__grw -- not checked, nothing applied"
             warnings=@($Context['__pimScopeWarnings']) }
     }
+    # ONE-SAVE-1: the lists of one save belong together. When such a save came in while the lists were read, they are read again.
+    $__half = $false; $__saves = Get-PimWholeSaves
+    for ($__turn = 1; ; $__turn++) {
     $desired = @(& $p.GetDesired $Context)
+        if (-not $__saves) { break }
+        $__now = Get-PimWholeSaves -Floor $__saves.floor
+        if ($__now -and -not @($__now.ids.Keys | Where-Object { -not $__saves.ids.ContainsKey($_) }).Count) { break }
+        if ($__turn -ge 3) { $__half = $true; break }
+        if ($__now) { $__saves = $__now }
+        $global:PIM_DesiredReadErrors = @{}
+    }
+    if ($__half) {
+        $__hw = 'somebody was saving while the lists were read'
+        Write-Warning ("[engine] {0}: {1} -- nothing was compared and nothing applied (NOT CHECKED); the next run does it." -f $Scope, $__hw)
+        return [pscustomobject]@{ scope=$Scope; mode=$Mode; whatIf=[bool]$WhatIf; create=0; update=0; remove=0; nochange=0; applied=0; skipped=0; errors=0; plan=@()
+            ok=$false; notChecked=$true; error=$__hw; detail="${Scope}: $__hw -- not checked, nothing applied"
+            warnings=@($Context['__pimScopeWarnings']) }
+    }
     $__dre = @(@($global:PIM_DesiredReadErrors.Keys) | Sort-Object)
     # ADMINS-GO-ON-1: this tenant's own admins were read, only the managing tenant's list was not
     if ($__dre.Count -and $Scope -eq 'Admins' -and -not @($__dre | Where-Object { $_ -ne (Get-PimCentralAdminEntityName) }).Count) { $Context['__pimOnlySwitchOff'] = "the definitions could not be read ($($__dre -join ', '))" }
@@ -1663,7 +1703,8 @@ function Invoke-PimEngineScope {
     # --- EMERGENCY-EVERY-ROAD-1: AN EMERGENCY ACCOUNT KEEPS ITS ACCESS (never releasable) --------------------------------------
     # One check for every scope, before all the others: what it holds is no removal of this run. It covers the account itself, a
     # group that carries it, and the case that the list or the group could not be read. The drift read lists, it never writes.
-    $__emHeld = @()
+    # -> $__emWas: the list this plan is made with. Right before each write it is read again (Test-PimEmergencyBeforeWrite).
+    $__emHeld = @(); $__emWas = if (-not $WhatIf -and (@($diff.remove).Count -or @($diff.update).Count) -and (Get-Command Get-PimEmergencyListMark -ErrorAction SilentlyContinue)) { Get-PimEmergencyListMark } else { $null }
     if (@($diff.remove).Count -and -not ($WhatIf -and $global:PIM_DriftReadPlan)) {
         if (Get-Command Split-PimEmergencyRemovals -ErrorAction SilentlyContinue) { $__em = Split-PimEmergencyRemovals -Scope $Scope -Remove @($diff.remove) -Context $Context -NoWrite:([bool]$WhatIf) }
         else { $__em = @{ remove = @(); held = @(@($diff.remove) | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ item = $_; accounts = @(); why = 'the list of emergency accounts could not be used in this run (PIM-BreakGlassAccounts.ps1 is not loaded)'; unread = $true } }) } }
@@ -1697,6 +1738,13 @@ function Invoke-PimEngineScope {
                 }
             }
         }
+    }
+
+    # EMERGENCY-UNNAMED-1: what waits because no emergency account is named leaves this run here, before the budget: it never counts there and never holds the others back
+    if ($__lga -and $__lga.why -is [hashtable] -and $__lga.why.Count) {
+        $__unKeep = { param($x) -not $__lga.why.ContainsKey("$($x.key)".Trim().ToLowerInvariant()) }
+        $__lgaAll = @($__lgaAll | Where-Object { $_ -and (& $__unKeep $_) })
+        $diff = [pscustomobject]@{ create = @($diff.create); update = @(@($diff.update) | Where-Object { $_ -and (-not $__lgaEnd["$($_.key)".Trim().ToLowerInvariant()] -or (& $__unKeep $_)) }); remove = @(@($diff.remove) | Where-Object { $_ -and (& $__unKeep $_) }); nochange = @($diff.nochange) }
     }
 
     # --- G4: UNIVERSAL REMOVAL BUDGET (operator directive 2026-08-06) -----------------
@@ -2008,6 +2056,17 @@ function Invoke-PimEngineScope {
                 return
             }
         }
+        # EMERGENCY-UNNAMED-1: somebody who is named as an emergency account while this run works is protected in this run
+        if (-not $WhatIf -and ($op -eq 'Remove' -or ($op -eq 'Update' -and $__lgaEnd["$($item.key)".Trim().ToLowerInvariant()])) -and (Get-Command Test-PimEmergencyBeforeWrite -ErrorAction SilentlyContinue)) {
+            $__emSame = @(if ($item.PSObject.Properties['atomicGroup'] -and "$($item.atomicGroup)") { @($diff.remove) | Where-Object { $_ -and "$($_.atomicGroup)" -eq "$($item.atomicGroup)" } } else { $item })
+            $__emNo = try { Test-PimEmergencyBeforeWrite -Scope $Scope -Items $__emSame -Context $Context -Was $__emWas } catch { "the emergency accounts could not be checked right before this change ($((("$($_.Exception.Message)") -split "`n")[0])); the next run looks again" }
+            if ($__emNo) {
+                Write-Host ("    [h] {0} HELD: {1}" -f $item.key, $__emNo) -ForegroundColor Red
+                & $watchAdd $op $item 'waiting' "held: $__emNo"
+                $script:__skipped++
+                return
+            }
+        }
         # The first removal that is really made spends the releases this pass goes by (a provider that removes in its own update does the same).
         if (-not $WhatIf -and ($op -eq 'Remove' -or ($op -eq 'Update' -and $__lgaEnd["$($item.key)".Trim().ToLowerInvariant()])) -and (Get-Command Complete-PimGuardRelease -ErrorAction SilentlyContinue) -and -not (Complete-PimGuardRelease -Context $Context -Scope $Scope)) {
             & $watchAdd $op $item 'waiting' 'held: a release this plan needs is no longer there'
@@ -2075,13 +2134,18 @@ function Invoke-PimEngineScope {
                 if ($__audB.refused) { throw $__audB.refused }   # a handler that swallowed the refusal: the change was not made
                 # ...and what a Create returned is an object this run created: a later step may have to wait for it.
                 if ($op -eq 'Create') { Register-PimNewObjectsFromResult -Result $__r -Kind $Scope }
-                $__reported = $false; $__waits = ''   # pimWaits: done, but a part of the row is still to be written -- it stays open for the commit
+                $__reported = $false; $__whyNot = ''; $__waits = ''   # pimWaits: done, but a part of the row is still to be written -- it stays open for the commit
                 foreach ($__o in @($__r)) {
                     if ($null -ne $__o -and $__o.PSObject -and ($__o.PSObject.Properties.Name -contains 'pimWaits')) { $__waits = "$($__o.pimWaits)" }
-                    if ($null -ne $__o -and $__o.PSObject -and ($__o.PSObject.Properties.Name -contains 'pimApplied') -and (-not $__o.pimApplied)) { $__reported = $true }
+                    if ($null -ne $__o -and $__o.PSObject -and ($__o.PSObject.Properties.Name -contains 'pimApplied') -and (-not $__o.pimApplied)) {
+                        $__reported = $true
+                        if ($op -eq 'Create' -and $__o.PSObject.Properties['pimNotMade'] -and $__o.pimNotMade) { $script:__notMade++ }
+                        # HOLD-SHOWS-WHY-1: the handler's own reason goes to the page ('say' = the same in plain words, when it has one)
+                        foreach ($__f in 'say', 'reason', 'note') { if (-not $__whyNot -and $__o.PSObject.Properties[$__f]) { $__whyNot = "$($__o.$__f)".Trim() } }
+                    }
                 }
                 if ($__reported) {
-                    & $watchAdd $op $item 'waiting' 'reported only -- not applied by this run (a hold or report mode)'
+                    & $watchAdd $op $item 'waiting' $(if ($__whyNot) { $__whyNot } else { 'PIM Manager did not make this change in this run, and gave no reason. Look at the log of this run in Jobs > Engine logs & errors.' })
                     if ($__audB.written) { Write-PimEngineChangeAudit -Scope $Scope -Entity $entity -Op $op -Item $item -Result 'not-applied'; & $__audClosed $op $item $entity 'not-applied' }
                     $script:__skipped++
                     # 2026-09-21 (operator, on a held run: "terrible error messages"): a hold reported 117 identical
@@ -2153,7 +2217,7 @@ function Invoke-PimEngineScope {
             Write-Host ("    [{0}] {1} (plan)" -f $sym, $item.key) -ForegroundColor DarkGray
         }
     }
-    $script:__applied = 0; $script:__errors = 0; $script:__skipped = 0; $script:__reportedShown = 0
+    $script:__applied = 0; $script:__errors = 0; $script:__skipped = 0; $script:__reportedShown = 0; $script:__notMade = 0
     $global:PIM_AuditRefusedInRow = 0   # AUDIT-1: each scope asks the database anew
     $script:__createdKeys = New-Object System.Collections.Generic.List[string]; $script:__removedKeys = New-Object System.Collections.Generic.List[string]
     $script:__failures = New-Object System.Collections.Generic.List[object]; $script:__doneKeys = [System.Collections.Generic.List[string]]::new()
@@ -2411,6 +2475,7 @@ function Invoke-PimEngineScope {
         held=$__held.Count; absent=$__absent.Count; conflicts=$__conflicts.Count
         removeRowsDone=$__rowsDone
         notRead=$__polUnread.Count                # POLICY-UNREAD-1: policies this run could not read (in no other count)
+        notMade=[int]$script:__notMade            # PASS-NOT-MADE-SAID-1: of 'create', what the step refused to make (a pass that could not be mailed)
         unmanaged=@($__unmanaged).Count           # SEC-80: live items a prune left alone (not defined in PIM Manager)
         guardReleases=@($__guardReleases.ToArray()) + @($(if (Get-Command Get-PimGuardSpentReleases -ErrorAction SilentlyContinue) { Get-PimGuardSpentReleases -Context $Context -Scope $Scope }) | Where-Object { $_ })  # §96.6: the guard releases this run used ({ guardId; releaseId; planHash })
         guardApprovals=$__guardApprovals.ToArray()  # PIM 100.119: the approvals given at commit this run used ({ guardId; approvalId; approvedBy; items })
@@ -2587,9 +2652,8 @@ function Complete-PimRemoveRows {
             $key = if (Get-Command Get-PimStoreRowKey -ErrorAction SilentlyContinue) { "$(Get-PimStoreRowKey -Base $Entity -Row $r)".Trim() } else { '' }
             if (-not $key) { Write-Warning ("  [engine] {0}: a finished Remove row in '{1}' has no store key -- it was NOT deleted; delete it by hand." -f $Scope, $Entity); continue }
             try {
-                $cur = Get-PimSqlRow -ConnectionString $cs -Entity $Entity -Key $key
-                if ($null -eq $cur -or -not (& $isRemove $cur)) { continue }
-                Remove-PimSqlRow -ConnectionString $cs -Entity $Entity -Key $key
+                $cur = Remove-PimSqlRowWhen -ConnectionString $cs -Entity $Entity -Key $key -While $isRemove
+                if ($null -eq $cur) { continue }
                 $deleted.Add($key); $closed.Add($r)
                 if (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) {
                     try { [void](Write-PimAuditEvent -Action 'row.remove.completed' -Target "$Entity|$key" -Before $cur) } catch { Write-Warning ("  [engine] Remove row '{0}' deleted but NOT audited: {1}" -f $key, $_.Exception.Message) }
@@ -2784,7 +2848,8 @@ function Add-PimAdminHeldDeleteResults {
     #   failed   -> an Admins item failure: counted in errors, classified by the failure catalog (New-PimEngineItemFailure),
     #               in the change audit 'error', and in the Admins slice of EngineItemFailures (rewritten with the WHOLE
     #               Admins list of this run, so the first pass's failures stay)
-    #   reported -> unchanged: a guard refused it, reported only, as the scope already counted it
+    #   reported -> the counts stay: a guard refused it, reported only, as the scope already counted it
+    # What became of each also goes to the follow-up of its commit, which said until now that the delete waits for the membership removals.
     # -ScopeResult is the Admins result object Invoke-PimEngineScope returned (applied / skipped / errors / ok / failures).
     param([AllowNull()][object]$ScopeResult, [AllowNull()][object[]]$Outcomes = @(), [switch]$WhatIf, [string]$Entity = 'Account-Definitions-Admins')
     if ($null -eq $ScopeResult -or $WhatIf) { return }
@@ -2810,6 +2875,18 @@ function Add-PimAdminHeldDeleteResults {
             }
             $newFail++
         }
+    }
+    if ((Get-Command Update-PimCommitOutcomes -ErrorAction SilentlyContinue) -and (Get-Command Get-PimCommitWatchItemRef -ErrorAction SilentlyContinue)) {
+        try {
+            $told = @(foreach ($o in @($Outcomes)) {
+                    if ($null -eq $o) { continue }
+                    $ref = Get-PimCommitWatchItemRef -Entity $Entity -Item $o.item -Op 'Update'; if (-not $ref) { continue }
+                    $res = switch ("$($o.outcome)") { 'applied' { 'ok' } 'failed' { 'failed' } default { 'waiting' } }
+                    [pscustomobject]@{ entity = $ref.entity; key = $ref.key; action = 'Update'; result = $res; reason = $(if ($res -eq 'failed') { "$($o.error)" } else { "$($o.reason)" }) }
+                })
+            $cs = if ($told.Count) { Get-PimSqlSettingsConnectionString }
+            if ($cs) { Update-PimCommitOutcomes -ConnectionString $cs -Items $told -Scope 'Admins' }
+        } catch { Write-Warning ("  [engine] Admins: what became of the held deletes was not told to the commit: {0}" -f $_.Exception.Message) }
     }
     $ScopeResult.failures = $fails.ToArray()
     $ScopeResult.ok = ([int]$ScopeResult.errors -eq 0)
@@ -2959,6 +3036,8 @@ function Invoke-PimEngine {
     $Context['adminDeleteDefer'] = $false
     # what the administrator check holds is remembered and, when it is due, mailed once for the whole run
     if (-not $WhatIf -and (Get-Command Save-PimLastGaRun -ErrorAction SilentlyContinue)) { Save-PimLastGaRun -Context $Context -Results $out.ToArray(); Save-PimLastGaWatch -Context $Context -Results $out.ToArray() }
+    # what waits because no emergency account is named: one line, one mail (EMERGENCY-UNNAMED-1)
+    if (-not $WhatIf -and (Get-Command Save-PimUnnamedRun -ErrorAction SilentlyContinue)) { Save-PimUnnamedRun -Context $Context }
     # the same for what an emergency account kept (EMERGENCY-EVERY-ROAD-1)
     if (-not $WhatIf -and (Get-Command Save-PimEmergencyRun -ErrorAction SilentlyContinue)) { Save-PimEmergencyRun -Context $Context }
     # and whether every account on the emergency list is there at Microsoft (EMERGENCY-LIST-NAME-1)

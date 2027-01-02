@@ -93,6 +93,7 @@ $shared = Resolve-Path (Join-Path $here '..\..\engine\_shared')
 . (Join-Path $shared 'PIM-ChangeQueue.ps1')
 . (Join-Path $shared 'PIM-SqlStore.ps1')
 . (Join-Path $here '_PimSetupShared.ps1')   # Get-PimSqlContainedUserSql + its read-back (IMP-49 d)
+. (Join-Path $shared 'PIM-SqlAccess.ps1')   # Get-PimSqlSetupUserMarkSql
 
 if (-not $DbUserName) { $DbUserName = "AutomateIT-Modern-$(($SqlServerFqdn -split '\.')[0] -replace '^sql-ait-','')" }
 # IMP-49 d: the engine's runtime set -- never db_owner, never dbmanager.
@@ -147,6 +148,9 @@ $grantBack = Invoke-AsAdmin $Database (Get-PimSqlContainedUserReadBackSql -DbUse
 $grantVerdict = Test-PimSqlContainedUserReadBack -Row $grantBack -Roles $engineRoles -RevokeRoles $broadRoles -DbUserName $DbUserName
 if (-not $grantVerdict.ok) { Write-Host "RESULT: FAILED -- the database user did not converge: $($grantVerdict.problems -join '; ')" -ForegroundColor Red; exit 1 }
 Write-Host "    read back: $DbUserName = $($engineRoles -join ' + ')$(if (@($grantVerdict.extra).Count) { "; $(@($grantVerdict.extra) -join '; ')" })" -ForegroundColor DarkGray
+
+# DATABASE-LOOK-1: the database set-up knows this user as one that setup made, whatever its name is
+try { Invoke-AsAdmin $Database (Get-PimSqlSetupUserMarkSql -UserName $DbUserName) } catch { Write-Host "    the user is not marked as made by setup: $($_.Exception.Message)" -ForegroundColor Yellow }
 
 Write-Host "[3] pim schema, connecting AS the modern SPN (certificate) ..." -ForegroundColor Yellow
 $global:PIM_TenantId          = $TenantId

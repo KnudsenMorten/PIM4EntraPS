@@ -252,6 +252,7 @@ function Get-PimChangeRiskReason {
     param([string]$Kind = '', [string]$Action = '', [string]$Text = '')
     $a = "$Action".Trim().ToLowerInvariant(); $t = "$Text"
     if ($a -match 'guard\.release|guard-release') { return 'a safety guard was released' }
+    if ($a -match 'guard-leaver-first-time') { return 'a safety guard was changed' }
     if ($a -match 'break-?glass' -or $t -match '(?i)break-?glass') { return 'break-glass account change' }
     if ($a -match '^emergency\.') { return 'emergency override' }
     if ($Kind -eq 'Removed' -or $a -match 'offboard|remove|revoke|delete') { return 'access removed' }
@@ -350,6 +351,7 @@ function Get-PimDailyChangesReport {
         }
         # Safety events -- rows even though they are not delegations.
         if ($al -match '^guard\.release|^settings\.guard-release') { & $add $ts $actor 'Guard release' 'Safety guard' "$target" '' '' $action $target; continue }
+        if ($al -eq 'settings.guard-leaver-first-time') { & $add $ts $actor 'Changed' 'Safety guard' "$target" '' '' $action $target; continue }
         if ($al -match '^settings\.breakglass-accounts\.') { & $add $ts $actor 'Break-glass' 'Break-glass accounts' ("$target ($($al -replace '^settings\.breakglass-accounts\.', ''))") '' '' $action $target; continue }
         if ($al -match '^emergency\.') { & $add $ts $actor 'Emergency' 'Emergency override' ("$target ($al)") '' '' $action $target; continue }
         # Every other delegation / account lifecycle event the summary counts.

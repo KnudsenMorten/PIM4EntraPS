@@ -481,7 +481,9 @@ function Invoke-PimAccessGrantDenyJobStep {
           [Parameter(Mandatory)][scriptblock]$GetRecord, [Parameter(Mandatory)][scriptblock]$SetRecord, [Parameter(Mandatory)][scriptblock]$ExecutionStatus,
           [Parameter(Mandatory)][scriptblock]$Gate, [Parameter(Mandatory)][scriptblock]$Start, [datetime]$NowUtc = [datetime]::UtcNow,
           # what the start is for, in the log line; one count of starts for every reason
-          [string]$Wait = 'waiting for the database job to apply the access-table refusal', [string]$Still = 'the refusal is still not proven')
+          [string]$Wait = 'waiting for the database job to apply the access-table refusal', [string]$Still = 'the refusal is still not proven',
+          # -Held: the step waits for what the last look at the database found: one start per release, then at most one a day; with -StillThere none until it is gone
+          [switch]$Held, [switch]$StillThere)
     $o = @{ started = $false; execution = ''; state = ''; line = '' }
     try {
         # without this release's version a start could not be recorded against it (it would repeat every run): never start
@@ -502,9 +504,9 @@ function Invoke-PimAccessGrantDenyJobStep {
             }
             $last = $null; try { $last = [datetimeoffset]::Parse("$(ConvertTo-PimAccessGrantUtcText (Get-PimAccessGrantField $rec 'startedUtc'))", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal).UtcDateTime } catch { $last = $null }
             # after those, one start a day: what stood in the way may be gone. A start whose time cannot be read counts as just made
-            if ($starts -ge (Get-PimAccessGrantDenyJobMaxStarts) -and ($null -eq $last -or ($NowUtc.ToUniversalTime() - $last).TotalHours -lt 24)) {
+            if ($starts -ge $(if ($Held) { 1 } else { Get-PimAccessGrantDenyJobMaxStarts }) -and ($StillThere -or $null -eq $last -or ($NowUtc.ToUniversalTime() - $last).TotalHours -lt 24)) {
                 $o.state = 'exhausted'
-                $o.line = "$($wait): it ran $starts time(s) for this release (last: $st) and $Still -- it is started again at most once a day; an admin run through the Support app does it at once"
+                $o.line = "$($wait): it ran $starts time(s) for this release (last: $st) and $Still -- it is started again $(if ($StillThere) { 'when that is gone, or with the next release' } elseif ($Held) { 'at most once a day, to look again' } else { 'at most once a day; an admin run through the Support app does it at once' })"
                 return $o
             }
             $o.state = 'retry'
@@ -1627,6 +1629,8 @@ function Register-PimAccessRefusalReport {
         -Answer changed = the database's own protection is not as PIM made it (Invoke-PimSqlStoreCheck: a trigger, a text, a history, a user
           or a right that gets past the refusal), now or before this run put it right: from the FIRST run, once a day, its own part
           (database-check.found), the same code. Counts nothing.
+        -Answer look = the look of the database job (DATABASE-LOOK-1) found something PIM did not make and steps wait for it: once a day, the same code, its own part, with
+          -Counts in it and nothing else (database-look.m1.r0.d0.t0.s0.n0.p0; no counts = database-look.unread). Counts nothing.
         -Answer waits = refused, but that check could not read everything (the rights the database job reads, too): counted as unread, nothing
           on runs 1 and 2, from the third in a row the part access-refusal.unread-3.
       All are warnings, never a failed update run (Invardia's ruling). Each has its own part, so a report earlier the same day never
@@ -1634,18 +1638,23 @@ function Register-PimAccessRefusalReport {
       Never a mail to the customer. NEVER throws. Returns @{ done; reason }: not done (the database cannot be reached) = the
       caller tries again later in the run. Seams: -GetSetting / -SetSetting.
     #>
-    param([AllowEmptyString()][string]$ConnectionString = '', [AllowEmptyString()][string]$Answer = 'unread', [AllowEmptyString()][string]$RunId = '', [datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$GetSetting = $null, [scriptblock]$SetSetting = $null)
+    param([AllowEmptyString()][string]$ConnectionString = '', [AllowEmptyString()][string]$Answer = 'unread', [AllowEmptyString()][string]$RunId = '', [datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$GetSetting = $null, [scriptblock]$SetSetting = $null, [AllowNull()][System.Collections.IDictionary]$Counts = $null)
     try {
         $waits = ($Answer -eq 'waits')
-        if ($Answer -notin @('refused', 'allowed', 'owner', 'changed')) { $Answer = 'unread' }
+        if ($Answer -notin @('refused', 'allowed', 'owner', 'changed', 'look')) { $Answer = 'unread' }
         if (-not (Get-Command Register-PimTrustStaleReport -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ done = $false; reason = 'the run report is not loaded' } }
         $csR = $ConnectionString
         if (-not $GetSetting -and -not "$csR".Trim()) { return [pscustomobject]@{ done = $false; reason = 'not yet, no database connection' } }
         if (-not $GetSetting) { $GetSetting = { param($n) Get-PimSqlSettingRaw -ConnectionString $csR -Name $n } }
         if (-not $SetSetting) { $SetSetting = { param($n, $v) Set-PimSqlSetting -ConnectionString $csR -Name $n -ValueJson (ConvertTo-Json -InputObject $v -Depth 6 -Compress) } }
         $day = $NowUtc.ToUniversalTime().ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
-        if ($Answer -eq 'changed') {
-            $r = Register-PimTrustStaleReport -Job 'pim-update' -Part 'database-check.found' -Code 'UPDATE-DATABASE-STEP-PENDING' -SinceUtc $day -NowUtc $NowUtc -GetSetting $GetSetting -SetSetting $SetSetting
+        if ($Answer -in 'changed', 'look') {
+            $part = 'database-check.found'
+            if ($Answer -eq 'look') {
+                $part = 'database-look.unread'
+                if ($Counts -and @($Counts.Values | Where-Object { [int]$_ -gt 0 }).Count) { $part = 'database-look.' + (@(foreach ($x in @('m', 'strongOther'), @('r', 'rightOther'), @('d', 'dbTriggers'), @('t', 'tableTriggersOther'), @('s', 'signedOther'), @('n', 'numbered'), @('p', 'ownOther')) { "$($x[0])$([math]::Min(9999, [int]$Counts[$x[1]]))" }) -join '.') }
+            }
+            $r = Register-PimTrustStaleReport -Job 'pim-update' -Part $part -Code 'UPDATE-DATABASE-STEP-PENDING' -SinceUtc $day -NowUtc $NowUtc -GetSetting $GetSetting -SetSetting $SetSetting
             return [pscustomobject]@{ done = [bool]($r.registered -or "$($r.reason)" -eq 'already registered'); reason = "$(if ($r.registered) { 'registered' } else { $r.reason })" }
         }
         $unreadRuns = Update-PimAccessRefusalUnreadRuns -Answer $Answer -RunId $RunId -NowUtc $NowUtc -GetSetting $GetSetting -SetSetting $SetSetting

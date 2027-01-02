@@ -1,0 +1,30 @@
+{
+  "version": "3.1.126",
+  "date": "2027-01-01",
+  "type": "security",
+  "summary": "This is a security release. PIM Manager makes a first sign-in pass by itself only for an account it made, and a stopped update is finished by itself. Good to know: after this update, SuperAdmins see \"Guard mode: Strict\" for 24 hours. It is a reminder to check the changes, and no limit is changed.",
+  "new": [
+    {
+      "title": "A stopped update goes on by itself",
+      "text": "If an update is stopped halfway, the next check or the next night finishes it. The check comes every 15 minutes. There are three tries at most. If it still isn't done, the SuperAdmins are told."
+    },
+    {
+      "title": "The update job needs less memory",
+      "text": "The update job uses less memory, and writes down how much it used. That shows why an update was stopped."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "The first sign-in pass",
+      "text": "PIM Manager makes a first sign-in pass by itself only for an account it made. For other administrators the page Accounts & TAP says what to do."
+    },
+    {
+      "title": "A pass you order",
+      "text": "A pass is only made when it is clear whose account it is and who gets it. If it isn't, no pass is made, the old one stays, and PIM Manager says what to do. Sometimes that takes a SuperAdmin."
+    },
+    {
+      "title": "The same program as 3.1.125",
+      "text": "This version has the same program as 3.1.125, with a new number."
+    }
+  ]
+}

@@ -262,32 +262,137 @@ function Test-PimAdminMadeInHistory {
     } catch { Write-Warning "  [admins] ${k}: the history could not be read, so it is not known whether PIM Manager made this account: $($_.Exception.Message)"; return $null }
 }
 
+function Get-PimAdminAccountOrigin {
+    <#
+      ADMIN-FULL-ADDRESS-1. HOW is the account of this administrator line known? The one decision for managing an account (the Admins job, the offboarding,
+      a request a person ordered) and for the first pass that is made without anybody asking for it (-NotByName). Returns @{ how; why }:
+        existing    an existing account (AdminType): it has its own rule, delegations only;
+        made        it is written down that PIM Manager made it;
+        history     the history says so (Test-PimAdminMadeInHistory);
+        name        an own line, and the name is an admin name of this company: nothing else says so;
+        old         a shared administrator from before this was kept (Get-PimAdminSharedOrigin);
+        not-ours    PIM Manager did not make it;
+        not-known   that could not be read, or is not written down yet: why = the reason;
+        ''          no line or no name: nothing to say.
+      -Completed: the account was found only because the address of a bare name was completed (Get-PimAdminRowAddress): its name says nothing then.
+      -NotByName: look further than 'name' and 'old', in the history too. They are the answer only when the history was read and does not say it.
+    #>
+    param([AllowNull()][object]$Row, [string]$Upn = '', [AllowNull()][hashtable]$CreatedByPim = $null, [switch]$Completed, [switch]$NotByName)
+    $is = { param($how, $why) @{ how = $how; why = "$why" } }
+    if ($null -eq $Row) { return (& $is '') }
+    if (Test-PimAdminIsExistingAccount -Row $Row) { return (& $is 'existing') }
+    $u = "$Upn".Trim()
+    foreach ($n in @('UserPrincipalName', 'userPrincipalName', 'UPN')) {
+        if ($u) { break }
+        if ($Row -is [System.Collections.IDictionary]) { if ($Row.Contains($n)) { $u = "$($Row[$n])".Trim() } } elseif ($Row.PSObject.Properties[$n]) { $u = "$($Row.$n)".Trim() }
+    }
+    $by = ''
+    $shared = Get-PimAdminSharedOrigin -Row $Row -Upn $Upn -CreatedByPim $CreatedByPim
+    if ($shared) {
+        if ($shared -eq 'ours') { return (& $is 'made') }
+        if ($shared -eq 'not-ours') { return (& $is 'not-ours') }
+        if ($shared -eq 'unknown') { return (& $is 'not-known' 'it is not written down yet whether PIM Manager made this account, or it was here before') }
+        if (-not $Completed) { $by = 'old' }
+    } else {
+        if (-not $u) { return (& $is '') }
+        $e = if ($CreatedByPim) { $CreatedByPim[$u.ToLowerInvariant()] } else { $null }
+        if ($CreatedByPim -and $CreatedByPim.ContainsKey($u.ToLowerInvariant()) -and "$($e.notOurs)" -ine 'True') { return (& $is 'made') }
+        if (-not $Completed -and (Test-PimAdminAccountNameIsPims -Upn $u) -ne $false) { $by = 'name' }
+        if ("$($e.notOurs)" -ieq 'True') { return (& $is $(if ($by) { $by } else { 'not-ours' })) }
+    }
+    if ($by -and -not $NotByName) { return (& $is $by) }
+    $made = Test-PimAdminMadeInHistory -Upn $u   # MADE-BEFORE-THE-LIST-1
+    if ($null -eq $made) { return (& $is 'not-known' 'the history could not be read, so it is not known whether PIM Manager made this account') }
+    if ($made) { return (& $is 'history') }
+    return (& $is $(if ($by) { $by } else { 'not-ours' }))
+}
+
 function Test-PimAdminRowAccountIsForeign {
     <#
       Is the account this NORMAL admin row names one PIM did NOT create (see the block above)? $true = refuse every write to
       it. An existing-account row is never "foreign" here (it has its own rule: delegations only). -Upn = the live account's
       UPN (default: the row's). -CreatedByPim = PIM's record of created accounts (UPN lower-case -> anything). A name that
-      cannot be judged (no naming known) is not foreign: the caller keeps today's behaviour.
+      cannot be judged (no naming known) is not foreign: the caller keeps today's behaviour. The decision is Get-PimAdminAccountOrigin's.
     #>
     param([AllowNull()][object]$Row, [string]$Upn = '', [hashtable]$CreatedByPim = $null)
-    if ($null -eq $Row) { return $false }
-    if (Test-PimAdminIsExistingAccount -Row $Row) { return $false }
-    $src = ''
-    if ($Row -is [System.Collections.IDictionary]) { if ($Row.Contains('AdminSource')) { $src = "$($Row['AdminSource'])" } } elseif ($Row.PSObject.Properties['AdminSource']) { $src = "$($Row.AdminSource)" }
-    if ($src.Trim() -ieq 'central') { return ((Get-PimAdminSharedOrigin -Row $Row -Upn $Upn -CreatedByPim $CreatedByPim) -in 'not-ours', 'unknown') }   # unknown: nothing is changed until it is known
-    $u = "$Upn".Trim()
-    if (-not $u) {
-        foreach ($n in @('UserPrincipalName', 'userPrincipalName', 'UPN')) {
-            $v = ''
-            if ($Row -is [System.Collections.IDictionary]) { if ($Row.Contains($n)) { $v = "$($Row[$n])" } } elseif ($Row.PSObject.Properties[$n]) { $v = "$($Row.$n)" }
-            if ($v.Trim()) { $u = $v.Trim(); break }
-        }
+    return ((Get-PimAdminAccountOrigin -Row $Row -Upn $Upn -CreatedByPim $CreatedByPim).how -in 'not-ours', 'not-known')   # not known: nothing is changed until it is known
+}
+
+function ConvertTo-PimAdminAccountName {
+    # ONE-LINE-PER-ACCOUNT-1. PURE. A name or an address in the one form in which two of them are compared: small letters, no spaces or signs that can't
+    # be seen, and a letter of full width as the plain letter. Only for comparing: never stored, never sent.
+    param([AllowNull()][AllowEmptyString()][string]$Name)
+    return ("$Name" -replace '[\p{C}\s]', '').Normalize([Text.NormalizationForm]::FormKC).ToLowerInvariant() -replace '[\p{C}\s]', ''
+}
+
+function Get-PimAdminLineAccountName {
+    # ONE-LINE-PER-ACCOUNT-1. PURE. The account a line means, in that form: its address, or its name when it has no address. '' for a line for the
+    # company's own directory alone (AD): that is another account.
+    param([AllowNull()][object]$Row)
+    if ($null -eq $Row) { return '' }
+    $val = { param($c) if ($Row -is [System.Collections.IDictionary]) { "$($Row[$c])" } elseif ($Row.PSObject.Properties[$c]) { "$($Row.$c)" } else { '' } }
+    if ((& $val 'TargetPlatform').Trim() -ieq 'AD' -and -not (Test-PimAdminIsExistingAccount -Row $Row)) { return '' }
+    $x = ConvertTo-PimAdminAccountName -Name (& $val 'UserPrincipalName')
+    if (-not $x) { $x = ConvertTo-PimAdminAccountName -Name (& $val 'UserName') }
+    return $x
+}
+
+function Select-PimAdminSameAccountLines {
+    <#
+      ONE-LINE-PER-ACCOUNT-1. PURE. The lines that mean the account of -Name: the same full address, or one of the two has only a name and that name is
+      the first part of the other's address, or both have only that name. Whatever the domain: a name alone doesn't say which one. The status or the type
+      of a line doesn't count. -Rows: this company's own lines and the shared ones, as stored.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Rows = @(), [AllowNull()][AllowEmptyString()][string]$Name)
+    $n = ConvertTo-PimAdminAccountName -Name $Name; if (-not $n) { return }
+    foreach ($r in @($Rows)) {
+        $x = Get-PimAdminLineAccountName -Row $r; if (-not $x) { continue }
+        if ($x -ceq $n -or (-not ($x.Contains('@') -and $n.Contains('@')) -and $x.Split('@')[0] -ceq $n.Split('@')[0])) { $r }
     }
-    if (-not $u) { return $false }
-    if ($CreatedByPim -and $CreatedByPim.ContainsKey($u.ToLowerInvariant()) -and "$($CreatedByPim[$u.ToLowerInvariant()].notOurs)" -ine 'True') { return $false }
-    if ((Test-PimAdminAccountNameIsPims -Upn $u) -ne $false) { return $false }
-    if ($CreatedByPim -and "$($CreatedByPim[$u.ToLowerInvariant()].notOurs)" -ieq 'True') { return $true }
-    return (-not (Test-PimAdminMadeInHistory -Upn $u))   # MADE-BEFORE-THE-LIST-1
+}
+function Get-PimAdminManyLinesPassText {
+    # ONE-LINE-PER-ACCOUNT-1. The ONE plain sentence when a pass is asked for an account that more than one line means.
+    return 'More than one line has this account. Keep one line, or write the full address on each line, and order the pass again.'
+}
+
+function Test-PimAdminAddressSigns {
+    # ONE-LINE-PER-ACCOUNT-1. PURE. Has this address only signs Microsoft takes in a sign-in name? Before the @ (or a name without one): a to z, 0-9 and
+    # ' . - _ ! # ^ ~ ; after it letters, digits, dots and hyphens; one @ at most. -cmatch: with -match a few other letters count as a k or an s.
+    # The object id of an account is no name.
+    param([AllowNull()][AllowEmptyString()][string]$Name)
+    $n = "$Name".Trim()
+    return ($n -cmatch '^[A-Za-z0-9''._!#^~-]+(@[A-Za-z0-9.-]+)?\z' -and $n -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\z')
+}
+
+function Get-PimPassAccount {
+    <#
+      ONE-LINE-PER-ACCOUNT-1. The account a pass is for, asked of Microsoft right before the first request about the pass: is its full sign-in name there
+      the address the pass is for? Capitals don't count. From then on only the id of this answer is used.
+      -Account: its id or address. -Address: the full address of the line; '' = not known. -Read { param($path) }.
+      Returns @{ ok; id; upn; again; reason }: upn = the name at Microsoft, for the log. again = not found, no answer, or not one account: it is tried again.
+      Changes nothing.
+    #>
+    param([Parameter(Mandatory)][string]$Account, [AllowNull()][AllowEmptyString()][string]$Address, [Parameter(Mandatory)][scriptblock]$Read)
+    $r = @{ ok = $false; id = ''; upn = ''; again = $false; reason = "Microsoft knows this account by another address than the one on the line. Write the right address in Advanced View (grid) > Admin accounts." }
+    $why = ''; $u = @()
+    try { $u = @(& $Read "/users/$([uri]::EscapeDataString($Account))?`$select=id,userPrincipalName" | Where-Object { $_ }) }
+    catch { $why = "$($_.Exception.Message)"; if ($why -match '(?i)ResourceNotFound|\b404\b') { $r.again = $true; $r.reason = 'Microsoft does not show this account yet, so nothing was changed.'; return $r } }
+    if (-not $why -and ($u.Count -ne 1 -or -not "$($u[0].id)".Trim() -or -not "$($u[0].userPrincipalName)".Trim())) { $why = 'not one account' }
+    if ($why) { $r.again = $true; $r.reason = "The account could not be read at Microsoft, so nothing was changed. It is tried again. The answer: $why"; return $r }
+    $r.upn = "$($u[0].userPrincipalName)".Trim()
+    if ((ConvertTo-PimAdminAccountName -Name $r.upn) -cne (ConvertTo-PimAdminAccountName -Name $Address)) { return $r }
+    $r.ok = $true; $r.id = "$($u[0].id)".Trim(); $r.reason = ''
+    return $r
+}
+
+function Get-PimAdminAddressSignsText {
+    # ONE-LINE-PER-ACCOUNT-1. The ONE plain sentence when there is no pass because of a sign in the address.
+    return "This address has a sign Microsoft doesn't take in a sign-in name. Write the address again in Advanced View (grid) > Admin accounts."
+}
+
+function Get-PimAdminNoAddressPassText {
+    # ADMIN-FULL-ADDRESS-1. The ONE plain sentence when a pass is asked for a line with only a name.
+    return 'This line has no full address. Write the full address in Advanced View (grid) > Admin accounts, and order the pass again.'
 }
 
 function Get-PimAdminForeignAccountText {

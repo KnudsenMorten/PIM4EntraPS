@@ -246,6 +246,8 @@ elseif ($r.exit -ne 0) {
     Write-Host '  The customer ends this access by switching the Invardia Support app off in Microsoft Entra ID (or Grant-PimSupportAccess.ps1 -Remove).' -ForegroundColor DarkGray
 }
 $script:ssjRc = [int]$r.exit
+# the guided install reads this: the customer withdrew the support access here ('withdrawn'), or the job could not read whether that is so ('unread')
+$global:PIM_SupportAccessKept = $(if ($mode -ne 'install' -or $r.exit -eq 0 -or -not $r.result -or -not $r.result.PSObject.Properties['withdrawn']) { '' } elseif ($null -eq $r.result.withdrawn) { 'unread' } elseif ($r.result.withdrawn -eq $true) { 'withdrawn' } else { '' })
 if ($r.whatIf -and -not @($r.problems).Count) { $script:ssjRc = 0 }
 } finally { Stop-PimScriptRun -Script 'Invoke-PimSupportSqlAccessJob' }
 exit $script:ssjRc

@@ -159,7 +159,7 @@ function Undo-PimAdminDeletePin {
 
 function Set-PimAdminDeletePinState {
     # Move ONE pin (by id) to -Status, with -ObjectId (a central pin pinned on first sight) and a note. THROWS on failure.
-    param([Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)][ValidateSet('claimed', 'deleted', 'failed', 'approved')][string]$Status,
+    param([Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)][ValidateSet('claimed', 'deleted', 'failed', 'approved', 'closed')][string]$Status,
           [string]$ObjectId = '', [string]$Note = '', [string]$ConnectionString = '', [datetime]$NowUtc = [datetime]::UtcNow)
     $stamp = $NowUtc.ToUniversalTime().ToString('o')
     [void](Update-PimAdminDeletePins -ConnectionString $ConnectionString -Change {
@@ -169,7 +169,7 @@ function Set-PimAdminDeletePinState {
             $c = [ordered]@{}; foreach ($pp in $p.PSObject.Properties) { $c[$pp.Name] = $pp.Value }
             $c['status'] = $Status
             if ("$ObjectId".Trim()) { $c['objectId'] = "$ObjectId".Trim().ToLowerInvariant() }
-            if ($Status -in @('deleted', 'claimed', 'failed')) { $c['doneUtc'] = $stamp }
+            if ($Status -in @('deleted', 'claimed', 'failed', 'closed')) { $c['doneUtc'] = $stamp }
             if ("$Note".Trim()) { $c['note'] = "$Note" }
             [pscustomobject]$c
         }
@@ -182,7 +182,7 @@ function Get-PimAdminDeletePinDecision {
         -Pins   every pin ($null = the pins could not be read: refused)
         -Source 'local' | 'central' -- a central row is deleted only on a central pin, a local row only on a local pin
       Returns @{ act; code; reason; pin; pinObjectId } -- pinObjectId is what to pin for a central pin seen the first time.
-      Codes: pins-unreadable | no-pin | tombstoned | claimed | other-object | no-object | ok
+      Codes: pins-unreadable | no-pin | tombstoned | claimed | closed | other-object | no-object | ok
     #>
     param([AllowNull()][object[]]$Pins, [Parameter(Mandatory)][string]$Key, [AllowNull()][string]$LiveObjectId, [ValidateSet('local', 'central')][string]$Source = 'local')
     $o = [ordered]@{ act = $false; code = ''; reason = ''; pin = $null; pinObjectId = '' }
@@ -199,6 +199,8 @@ function Get-PimAdminDeletePinDecision {
     $st = "$($p.status)".Trim().ToLowerInvariant()
     if ($st -eq 'deleted') { $o.code = 'tombstoned'; $o.reason = ("the delete was done once ({0}, object id {1}) -- the row is closed and acts on no account again (this account: object id {2})" -f "$($p.doneUtc)", "$($p.objectId)", $(if ($live) { $live } else { 'none' })); return [pscustomobject]$o }
     if ($st -eq 'claimed') { $o.code = 'claimed'; $o.reason = ("a delete of object id {0} was started ({1}) and never confirmed -- nothing more is done; an operator confirms the delete again" -f "$($p.objectId)", "$($p.doneUtc)"); return [pscustomobject]$o }
+    # EMERGENCY-DELETE-1: refused for good, because the account was a named emergency account
+    if ($st -eq 'closed') { $o.code = 'closed'; $o.reason = "the order is closed since $(try { ([datetimeoffset]$p.doneUtc).UtcDateTime.ToString('yyyy-MM-dd HH:mm', [cultureinfo]::InvariantCulture) + ' UTC' } catch { "$($p.doneUtc)" }): $($p.note). Deleting it needs a new order"; return [pscustomobject]$o }
     if ($st -notin @('approved', 'failed')) { $o.code = 'no-pin'; $o.reason = "the delete pin is in state '$st' -- NOT deleted"; return [pscustomobject]$o }
     if (-not $live) { $o.code = 'no-object'; $o.reason = 'the account was not found'; return [pscustomobject]$o }
     $want = "$($p.objectId)".Trim().ToLowerInvariant()

@@ -274,7 +274,7 @@ function Get-PimPolicyTemplateDescription {
         renamed = $(if ($null -ne $rn) { [ordered]@{ from = "$(Get-PimPolicyTplProp $rn 'from')"; by = "$(Get-PimPolicyTplProp $rn 'by')"; utc = "$(Get-PimPolicyTplProp $rn 'utc')" } } else { $null })
         kind = $kind; kindLabel = (Get-PimPolicyTemplateKindLabel $kind)
         activation = $null; activationChecks = ''; mfa = $false; justification = $false; ticket = $false; authenticationContext = ''
-        approval = [ordered]@{ required = $false; mode = ''; approversSource = ''; approversText = ''; escalationHours = $null }
+        approval = [ordered]@{ required = $false; mode = ''; approversSource = ''; approversText = ''; escalationHours = $null; howText = '' }
         eligible = $null; active = $null; eligibleChecks = ''; activeChecks = ''
         notifications = @(); owner = $null; otherRules = @(); lines = @()
     }
@@ -309,10 +309,12 @@ function Get-PimPolicyTemplateDescription {
         $d.approval.approversSource = "$(Get-PimPolicyTplProp $ap 'approversSource')"
         $d.approval.approversText = Get-PimPolicyApproversText $d.approval.approversSource
         $eh = Get-PimPolicyTplProp $ap 'escalationHours'; if ($null -ne $eh -and "$eh" -ne '') { $d.approval.escalationHours = [int]$eh }
-        $modeText = if ($d.approval.mode -ieq 'Serial') { "serial: the first approver decides$(if ($null -ne $d.approval.escalationHours) { ", and after $($d.approval.escalationHours) hour(s) it escalates to the next" })" }
-                    elseif ($d.approval.mode -ieq 'Parallel') { 'parallel: any one approver decides' }
-                    elseif ($d.approval.mode) { $d.approval.mode } else { 'mode not set' }
-        $lines.Add("Activation needs APPROVAL ($modeText). Approvers: $($d.approval.approversText).")
+        # What the engine writes at Microsoft, for groups, Entra roles and Azure roles alike and in either mode: ONE stage with every approver in it.
+        # Only on a group does Serial add something: the people in escalationApprovers, when the template names any.
+        $d.approval.howText = 'all approvers are asked at the same time, and one yes is enough'
+        $later = "$(Get-PimPolicyTplProp $ap 'escalationApprovers')".Trim()
+        if ($later -and $kind -eq 'group' -and $d.approval.mode -match '(?i)serial' -and [int]$d.approval.escalationHours -gt 0) { $d.approval.howText += "; when nobody has answered after $($d.approval.escalationHours) hour(s), these are asked too: $later" }
+        $lines.Add("Activation needs APPROVAL ($($d.approval.howText)). Mode in the template: $(if ($d.approval.mode) { $d.approval.mode } else { 'not set' }). Approvers: $($d.approval.approversText).")
     } else {
         $lines.Add('No approval is needed to activate. On the delegations that use it the engine switches an approval it finds on the policy OFF; groups and roles covered only by the baseline sweep keep whatever approval they have.')
     }

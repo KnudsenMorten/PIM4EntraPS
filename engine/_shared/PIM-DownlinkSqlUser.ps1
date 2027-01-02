@@ -208,7 +208,7 @@ function Get-PimDownlinkSqlUserApplyLines {
         $sub[$r] = @($Catalog[$r])
     }
     $users = @(foreach ($r in $roles) { [pscustomobject]@{ userName = $UserName; appId = $AppId; role = $r } })
-    return @(Get-PimSqlAccessApplyBatches -Catalog $sub -Users $users)
+    return @(Get-PimSqlAccessApplyBatches -Catalog $sub -Users $users | ForEach-Object { ConvertTo-PimSqlAccessCall -Sql $_ })
 }
 
 function Get-PimDownlinkSqlUserSetupFact {

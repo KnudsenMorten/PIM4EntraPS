@@ -179,7 +179,8 @@ function Invoke-PimCommitTransaction {
         if ((Get-Command Test-PimSqlListChangedError -ErrorAction SilentlyContinue) -and (Test-PimSqlListChangedError -ErrorRecord $_)) { throw }   # says itself what to do
         $result.error = if ($_.Exception.Data -and $_.Exception.Data.Contains('PimCommitUnknown')) { "the database did not answer to the last step of this save, so it is not known whether it was saved. Load the list again and look before you save once more. Cause: $($_.Exception.Message)" }
                         else { "commit failed and was ROLLED BACK: nothing of it was saved. Cause: $($_.Exception.Message)" }
-        throw [System.Exception]::new($result.error)
+        $x = [System.Exception]::new($result.error); if ($_.Exception.Data -and $_.Exception.Data.Contains('PimCommitUnknown')) { $x.Data['PimCommitUnknown'] = $true }
+        throw $x
     }
 
     # 3) success -- prune old snapshots (never fatal).

@@ -902,6 +902,147 @@ function Add-PimSecurityTakenVersion {
     $all = @(@([pscustomobject][ordered]@{ version = $c; sequence = $Sequence; atUtc = $NowUtc.ToUniversalTime().ToString('o') }) + $old | Select-Object -First 5)
     return (ConvertTo-Json -InputObject ([ordered]@{ versions = $all }) -Depth 4 -Compress)
 }
+# ---- UPDATE-GOES-ON-1 -- AN UPDATE THAT WAS STOPPED HALFWAY IS FINISHED BY THE NEXT 15-MINUTE CHECK -------------------------------------
+# A run that moves a version writes down that it is busy before its first step, and clears it when it records how it ended. A run that is
+# stopped from outside leaves the note behind. UpdateBegun stays what it was: the database step had started (the updates switch reads it).
+function Get-PimUpdateOpenRunSetting { <# PURE. LITERAL. { version; sequence; runs; startedUtc; execution; step; told; memory }: version '' = no update is open #> return 'UpdateRunOpen' }
+function Get-PimUpdateOpenRunMax { <# PURE. LITERAL. After this many runs of one version that never ended, only the nightly run tries it. #> return 3 }
+function Get-PimUpdateOpenRunMaxAgeHours { <# PURE. LITERAL. A note older than this counts for nothing (as UpdateBegun). #> return 48 }
+function ConvertFrom-PimUpdateOpenRun {
+    <# PURE. That note as stored (JSON text or an object) -> a hashtable with all its fields and read ($false = stored, but not readable). #>
+    param([AllowNull()][object]$Stored)
+    $r = @{ read = $true; version = ''; sequence = 0; runs = 0; startedUtc = ''; execution = ''; step = ''; told = $false; memory = $null }
+    if ($null -eq $Stored -or ($Stored -is [string] -and -not $Stored.Trim())) { return $r }
+    $o = ConvertFrom-PimUpdateNowStored $Stored
+    if ($null -eq $o -or $null -eq (Get-PimUpdateNowField $o 'version')) { $r.read = $false; return $r }
+    foreach ($k in 'version', 'execution', 'step') { $r[$k] = "$(Get-PimUpdateNowField $o $k)".Trim() }
+    $r.told = ("$(Get-PimUpdateNowField $o 'told')" -eq 'True'); $r.memory = Get-PimUpdateNowField $o 'memory'
+    foreach ($k in 'sequence', 'runs') { $n = 0; if ([int]::TryParse("$(Get-PimUpdateNowField $o $k)", [ref]$n)) { $r[$k] = $n } }
+    $d = ConvertTo-PimUpdateNowUtc (Get-PimUpdateNowField $o 'startedUtc'); if ($null -ne $d) { $r.startedUtc = ([datetime]$d).ToString('o') }
+    return $r
+}
+function Test-PimUpdateOpenRunFresh {
+    <# PURE. Does that note still count? Under 48 hours old; a time ahead of now counts for nothing (five minutes for a clock that differs). #>
+    param([Parameter(Mandatory)][hashtable]$Record, [datetime]$NowUtc = [datetime]::UtcNow)
+    $at = ConvertTo-PimUpdateNowUtc $Record.startedUtc
+    if (-not $Record.version -or $null -eq $at) { return $false }
+    $h = ($NowUtc.ToUniversalTime() - $at).TotalHours
+    return ($h -ge (-5 / 60) -and $h -lt (Get-PimUpdateOpenRunMaxAgeHours))
+}
+function ConvertFrom-PimUpdateOpenRunOutcome {
+    <# PURE. The recorded outcome of the last update run (UpdateState, as stored) -> @{ read; version; utc; outcome }. version '' = no run has recorded one; read $false = not readable. #>
+    param([AllowNull()][object]$Stored)
+    $r = @{ read = $true; version = ''; utc = $null; outcome = '' }
+    if ($null -eq $Stored -or ($Stored -is [string] -and -not $Stored.Trim())) { return $r }
+    $o = ConvertFrom-PimUpdateNowStored $Stored
+    if ($null -eq $o -or $o -is [string]) { $r.read = $false; return $r }
+    $k = "$(Get-PimUpdateNowField $o 'kind')".Trim(); $oc = "$(Get-PimUpdateNowField $o 'outcome')".Trim()
+    if (($k -and $k -ne 'run') -or -not $oc) { return $r }
+    $r.utc = ConvertTo-PimUpdateNowUtc (Get-PimUpdateNowField $o 'tsUtc')
+    if ($null -eq $r.utc) { $r.read = $false; return $r }
+    # a run that put a version on names the whole image
+    $r.version = (("$(Get-PimUpdateNowField $o 'targetVersion')".Trim()) -split ':')[-1]; $r.outcome = $oc
+    return $r
+}
+function Get-PimUpdateOpenRunEnded {
+    <#
+      PURE. Did the run that left this note end by itself, and could it only not clear the note? 'yes' | 'no' | 'unread'.
+      yes = Azure's list says that run succeeded, or an outcome of that version (good or failed) was recorded at or after its start. After
+      -Told the failed outcome is the one that told it, so that one proves no end.
+    #>
+    param([AllowEmptyString()][string]$Version = '', [AllowNull()][object]$StartedUtc = $null, [AllowEmptyString()][string]$Execution = '', [bool]$Told = $false,
+          [Parameter(Mandatory)][hashtable]$Outcome, [AllowNull()][object[]]$Executions = $null)
+    if ($Execution -and @($Executions | Where-Object { $null -ne $_ -and "$($_.name)" -eq $Execution -and "$($_.status)" -eq 'Succeeded' }).Count) { return 'yes' }
+    if (-not $Outcome.read) { return 'unread' }
+    $at = ConvertTo-PimUpdateNowUtc $StartedUtc; $v = Get-PimUpdateCodeVersion $Version
+    if ($null -eq $at -or -not $v -or (Get-PimUpdateCodeVersion $Outcome.version) -ne $v) { return 'no' }
+    if ($Outcome.utc.AddSeconds(1) -le $at) { return 'no' }   # the record can hold whole seconds
+    if ($Told -and $Outcome.outcome -eq 'failed') { return 'no' }
+    return 'yes'
+}
+function Add-PimUpdateOpenRun {
+    <# PURE. That note when a run of -Version starts: the same version again counts on, another one (or the same one released again) starts at one.
+       -Ended: Get-PimUpdateOpenRunEnded's answer about the run before: one that ended starts at one, one that is not known to have been stopped is not added. #>
+    param([Parameter(Mandatory)][hashtable]$Record, [Parameter(Mandatory)][string]$Version, [int]$Sequence = 0, [ValidateSet('yes', 'no', 'unread')][string]$Ended = 'no',
+          [AllowEmptyString()][string]$Execution = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    $same = ($Ended -ne 'yes' -and $Record.read -and (Test-PimUpdateOpenRunFresh -Record $Record -NowUtc $NowUtc) -and (Get-PimUpdateCodeVersion $Record.version) -eq (Get-PimUpdateCodeVersion $Version) -and
+             ($Record.sequence -eq $Sequence -or $Record.sequence -eq 0 -or $Sequence -eq 0))
+    return @{ read = $true; version = $Version; sequence = $(if ($Sequence) { $Sequence } elseif ($same) { [int]$Record.sequence } else { 0 }); runs = $(if ($same -and $Ended -eq 'unread') { [math]::Max(1, [int]$Record.runs) } elseif ($same) { [int]$Record.runs + 1 } else { 1 })
+              startedUtc = $NowUtc.ToUniversalTime().ToString('o'); execution = $Execution; step = ''; told = [bool]($same -and $Record.told); memory = $null }
+}
+function ConvertTo-PimUpdateOpenRunJson {
+    <# PURE. That note -> the JSON to store. -Ended: no update is open any more; the highest memory of the run stays. #>
+    param([Parameter(Mandatory)][hashtable]$Record, [switch]$Ended)
+    if ($Ended) { return (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ version = ''; memory = $Record.memory })) }
+    $o = [ordered]@{}; foreach ($k in 'version', 'sequence', 'runs', 'startedUtc', 'execution', 'step', 'told', 'memory') { $o[$k] = $Record[$k] }
+    return (ConvertTo-Json -Compress -Depth 4 -InputObject $o)
+}
+function Get-PimUpdateOpenRunDecision {
+    <#
+      PURE. An update was stopped before it could record its end: does THIS 15-minute check finish it?
+        -Record        ConvertFrom-PimUpdateOpenRun's
+        -BegunVersion  the version whose database step had started (already judged by its age) and when (-BegunUtc); counts when there is no such note
+        -Outcome       ConvertFrom-PimUpdateOpenRunOutcome's: a run that recorded its end was not stopped, also when its note is still there
+        -Executions    Azure's list of runs of the update job (ConvertTo-PimUpdateNowExecutions); $null = not readable. -OwnExecution: this run
+        -Broken        ConvertFrom-PimUpdateBroken's;  -FirstStart  ConvertFrom-PimUpdateFirstStart's
+        -UpdatesOff    $true = switched off at this installation, or not readable
+        -ApprovedVersion  what the ring's signed release approves now; $null = not asked yet -> reason 'ask'
+      -> @{ go; reason; line; version; runs; spent; tell }. spent = no 15-minute check runs a whole update for it any more, the nightly run does;
+      tell = that has not been said yet.
+      reason: none | unreadable | old | busy | unreadable-runs | ended (the caller clears the note) | unread-outcome | broken | spent | went-back | off | hold | major | ask | not-approved | go
+    #>
+    param([Parameter(Mandatory)][hashtable]$Record, [AllowEmptyString()][string]$BegunVersion = '', [AllowNull()][object]$BegunUtc = $null, [AllowEmptyString()][string]$RunningVersion = '',
+          [Parameter(Mandatory)][hashtable]$Outcome, [AllowNull()][object[]]$Executions = $null, [AllowEmptyString()][string]$OwnExecution = '',
+          [Parameter(Mandatory)][hashtable]$Broken, [Parameter(Mandatory)][hashtable]$FirstStart, [bool]$UpdatesOff = $false, [bool]$Hold = $false,
+          [AllowNull()][object]$ApprovedVersion = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $r = @{ go = $false; reason = 'none'; line = ''; version = ''; runs = 0; spent = $false; tell = $false }
+    if (-not $Record.read) { $r.reason = 'unreadable'; return $r }
+    if ($Record.version) {
+        if (-not (Test-PimUpdateOpenRunFresh -Record $Record -NowUtc $NowUtc)) { $r.reason = 'old'; return $r }
+        $r.version = $Record.version; $r.runs = [math]::Max(1, [int]$Record.runs)
+    } elseif ("$BegunVersion".Trim()) { $r.version = "$BegunVersion".Trim(); $r.runs = 1 }
+    else { return $r }
+    $to = Get-PimUpdateCodeVersion $r.version; $run = Get-PimUpdateCodeVersion $RunningVersion; $max = Get-PimUpdateOpenRunMax
+    if (-not $to -or -not $run) { $r.reason = 'unreadable'; return $r }
+    # a run that still works has not been stopped: any other run in the list counts, whoever started it, whoever was first and however long it works
+    if ($null -eq $Executions) { $r.reason = 'unreadable-runs'; return $r }
+    $busy = @($Executions | Where-Object { $null -ne $_ -and "$($_.name)" -ne $OwnExecution -and "$($_.status)" -match '^(?i)(Running|Processing|Unknown)$' })
+    if ($busy.Count) { $r.reason = 'busy'; return $r }
+    # a run that ended and could only not clear its note: nothing to finish, nothing to count, nothing to tell
+    $end = Get-PimUpdateOpenRunEnded -Version $r.version -StartedUtc $(if ($Record.version) { $Record.startedUtc } else { $BegunUtc }) -Execution "$($Record.execution)" -Told ([bool]$Record.told) -Outcome $Outcome -Executions $Executions
+    if ($end -eq 'yes') { $r.reason = 'ended'; return $r }
+    if ($end -eq 'unread') { $r.reason = 'unread-outcome'; $r.line = "the update to version $to has left a note, and how the last run ended could not be read -- this check does not go on with it"; return $r }
+    # a version that stopped working here is not taken again, and an installation that went back stays there
+    if (-not $Broken.read -or ($Broken.version -and (Get-PimUpdateCodeVersion $Broken.version) -eq $to)) { $r.reason = 'broken'; return $r }
+    if ($r.runs -ge $max) { $r.spent = $true; $r.tell = -not [bool]$Record.told; $r.reason = 'spent'; return $r }
+    $pre = "the update to version $to was stopped before it ended"
+    # it was being put on and another version runs: the version before is back, or the new one never came. The nightly run decides
+    if (-not $FirstStart.read -or ($FirstStart.trying -and (Get-PimUpdateCodeVersion $FirstStart.version) -eq $to -and $run -ne $to)) { $r.reason = 'went-back'; $r.line = "$pre and version $run runs -- the nightly run takes it"; return $r }
+    if ($UpdatesOff) { $r.reason = 'off'; $r.line = "$pre -- updates are switched off here or the switch could not be read, so this check does not go on with it"; return $r }
+    if ($Hold) { $r.reason = 'hold'; $r.line = "$pre -- this installation is held, so this check does not go on with it"; return $r }
+    if (($to -split '\.')[0] -ne ($run -split '\.')[0]) { $r.reason = 'major'; $r.line = "$pre -- it is another major version, the nightly run takes it"; return $r }
+    if ($null -eq $ApprovedVersion) { $r.reason = 'ask'; return $r }
+    if ((Get-PimUpdateCodeVersion "$ApprovedVersion") -ne $to) { $r.reason = 'not-approved'; $r.line = "$pre -- the signed release of this ring does not name it now or could not be read, so this check does not go on with it"; return $r }
+    $r.go = $true; $r.reason = 'go'; $r.line = "$pre -- this check goes on with it (run $($r.runs + 1) of $max)"
+    return $r
+}
+function Get-PimUpdateOpenRunText {
+    <# PURE. What is said when an update was stopped too often: on the page, in the mail and to Invardia. #>
+    # -UpdatesOff: $true also when the switch could not be read. -ApprovedVersion: what the signed release of the ring names now, '' = nothing. -Broken: the version that stopped working here
+    param([Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][int]$Runs, [AllowEmptyString()][string]$Step = '', [AllowEmptyString()][string]$RunningVersion = '',
+          [bool]$Hold = $false, [bool]$UpdatesOff = $false, [Parameter(Mandatory)][AllowEmptyString()][string]$ApprovedVersion, [hashtable]$Broken = @{ read = $true; version = '' })
+    $same = ((Get-PimUpdateCodeVersion $Version) -eq (Get-PimUpdateCodeVersion $RunningVersion))
+    $now = Get-PimUpdateCodeVersion $ApprovedVersion; $run = Get-PimUpdateCodeVersion $RunningVersion
+    # the night takes another version only when it is newer than the one that runs, of the same major version, and did not stop working here
+    $takes = ((Compare-PimUpdateNowVersion -A $now -B $run) -eq 1 -and ($now -split '\.')[0] -eq ($run -split '\.')[0] -and $Broken.read -and (Get-PimUpdateCodeVersion "$($Broken.version)") -ne $now)
+    $next = if ($Hold) { 'This installation is held, so it is not tried again until Invardia ends the hold.' }
+            elseif ($UpdatesOff) { 'Updates are switched off here, or the switch could not be read: the nightly update tries it again only when they are on, or when it is a security release.' }
+            elseif ($now -and $now -eq (Get-PimUpdateCodeVersion $Version)) { 'The nightly update tries it again.' }
+            elseif ($takes) { "Invardia offers version $now now, so the nightly update takes that one." }
+            else { 'Invardia does not offer this version now, or that could not be read. The nightly update tries it again only when Invardia offers it.' }
+    return "The update to version $Version could not be finished: it was stopped $Runs times before it ended$(if ("$Step".Trim()) { ", the last time at '$("$Step".Trim())'" }). " +
+           $(if ($same) { "PIM Manager runs version $RunningVersion, and some of its jobs can still be on the version before." } else { "PIM Manager runs version $RunningVersion." }) + " $next"
+}
 function Get-PimUpdateSwitchDecision {
     <#
       PURE. May THIS run move the installation to the code version -TargetVersion?

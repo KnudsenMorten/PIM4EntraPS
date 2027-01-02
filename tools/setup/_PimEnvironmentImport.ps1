@@ -33,7 +33,7 @@ $script:PimImportNeverCopyExact = @(
     'License', 'MailSender', 'ManagerUrl', 'UpdateState', 'SchedulerTriggers', 'SchedulerTickJobId', 'JobRunHistory',
     'ConvergenceState', 'EngineItemFailures', 'HybridWorkerHeartbeat', 'HybridAdSyncLive', 'HybridAdSyncLiveWatch',
     'RecalcSignature', 'RecalcEntitySignatures', 'CommitWatch', 'CommitOutcomes', 'AlertFeed', 'AlertReceipts', 'DriftAlertState', 'DatabaseJobCheck', 'ApiKeys',
-    'UplinkState', 'TelemetryInstallId', 'InvardiaInstallKey', 'InvardiaInstallKeySource', 'InstallKeyClaimState', 'LicenceRequestState',
+    'UplinkState', 'TelemetryInstallId', 'InvardiaInstallKey', 'InvardiaInstallKeySource', 'InstallKeyClaimState', 'LicenceRequestState', 'LicenceRequestAsked',
     'LicenceRequestToken', 'InstallId', 'InstallEdition', 'EditionUpgrade', 'RfaSettings', 'UnmanagedAdmins', 'AzResPolicyMassHold',
     'AzResPolicyMassChangeApproval', 'GroupsPolicyMassHold', 'RemoveRowAbsentSeen', 'TenantCacheState', 'RingOrder',
     'GroupsPolicyMassChangeApproval', 'EntraRolePolicyMassHold', 'EntraRolePolicyMassChangeApproval',   # CODE REVIEW 2 (2026-10-13)
@@ -41,14 +41,18 @@ $script:PimImportNeverCopyExact = @(
     'DemoMode', 'DemoGuestGroup',   # s98: a live demo's own switch -- an import never turns another environment into a demo
     'SignedRequests', 'SignedRequestStats', 'SignedRequestJudged', 'SupportChangeHeld', 'SignedProofAlertState', 'SignedRequestsRecorded', 'SignedRequestsTrail', 'SignedRequestsTrailIndex',   # ENFORCE-SAFE-WAY-1 (3.1.97): the target's own observe days and mode
     'DownlinkIntentsApplied', 'TakenBackHere' <# comes along within one company: Join-PimImportTakenBack #>, 'SharedNamesNotTaken', 'SharedPeopleNotGiven', 'SharedPackageRefused',   # what the managing company decided and what was done with it HERE
-    'UpdateBegun', 'UpdateNowState', 'UpdateNowAudited',   # 3.1.97: which update began or was ordered HERE
+    'UpdateBegun', 'UpdateRunOpen', 'UpdateNowState', 'UpdateNowAudited',   # 3.1.97: which update began, stands open or was ordered HERE
     'SignedReleasesKept', 'UpdateBrokenHere', 'UpdateFirstStart', 'ImagesThatWorked',   # UPDATE-WAY-BACK-1: what Invardia signed for THIS installation, and which version stopped working HERE
     'SecurityReleaseTaken',   # UPDATE-1.6 (g) (3.1.102): which versions THIS installation took as security releases
     'AccessGrantMigration',   # ACCESS-ROLLBACK-1: how far THIS environment's access table is, and what its old list held
     'UpdateSwitchMarks',   # UPDATES-SWITCH-SECURITY-1 (3.1.97): which person set the updates switches HERE, under which text
     'LogRepeatSeen',    # §100.46: which repeating log lines THIS environment already printed (runtime state)
-    'AdminDeletePins', 'AdminAccountKnown',   # which account belongs to a name there says nothing here; review 1 fixes 2026-10-13 (decision 54): another environment's pinned account deletes are never this one's
-    'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'LeaverHoldMail', 'LeaverOpen', 'AdminTapHeld', 'PassReceivers', 'SupportProposalMailState', 'GuardLimits', 'HybridAdCleanupApproval', 'HybridAdServerAutoGroupsApproval', 'AdServerAutoGroups', 'AdServerAutoGroupsWaiting', 'AdServerAutoGroupsProgress', 'AdCleanupResult', 'AdCleanupLocalAdmin',   # PIM 100.119 B1: another environment's approvals / releases / holds are not this one's, and a guard's limit is set here by a SuperAdmin (audited), never carried in
+    'AdminDeletePins', 'AdminAccountKnown', 'AdminAccountKnownAd', 'EmergencyAccountsForWorker', 'GuardHoldsWorker', 'GuardReleasesUsed', 'DatabaseLook', 'ServerGroupsWritten',   # which account belongs to a name there says nothing here; review 1 fixes 2026-10-13 (decision 54): another environment's pinned account deletes are never this one's
+    'EmergencyListLooked', 'EmergencyUnnamedGuard', 'EmergencyListUnknownSince', 'StandingGlobalAdmins',   # EMERGENCY-UNNAMED-1: what is on record about the emergency list in THIS database, what waits here, and who is Global Administrator here
+    'OwnerIdentities', 'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'LeaverHoldMail', 'LeaverOpen', 'AdminTapHeld', 'PassReceivers', 'OwnerOtherAccount', 'OwnerAccountGone', 'SupportProposalMailState', 'SupportGroupReport', 'GuardLimits', 'HybridAdCleanupApproval', 'HybridAdServerAutoGroupsApproval', 'AdServerAutoGroups', 'AdServerAutoGroupsWaiting', 'AdServerAutoGroupsProgress', 'AdCleanupResult', 'AdCleanupLocalAdmin',   # PIM 100.119 B1: another environment's approvals / releases / holds are not this one's, and a guard's limit is set here by a SuperAdmin (audited), never carried in
+    'SecondPersonApproval', 'SecondPersonApprovalChange', 'ApprovalSelfApprove',   # SECOND-PERSON-OPTIONAL-1: whether a second person must approve is decided HERE
+    'GuardReleaseSecondPerson',   # GUARD-CHANGE-SECOND-1: an import must not switch the second person off past the second SuperAdmin HERE
+    'GuardLeaverFirstTime',   # LEAVER-FIRST-TIME-AUTO-1: whether accounts go off without a yes is decided HERE, on Guards
     'ReconcileRemovalMode', 'EnableAutomaticOffboarding',   # REVIEW FIXES 2026-10-13: the TARGET's own protection switches -- an import never changes whether THIS environment removes leftovers or offboards on its own; they are set on its Settings page (confirmation + the count shown)
     'WorkloadPrereqs',   # checks made against the SOURCE's engine identity (2026-10-04: the new internal environment showed the old one's green checks)
     # DENY-ENDS-ACCESS-1 (3.1.98, as in the configuration backup's never-copy list): the engine's own record of denied ends, the people's

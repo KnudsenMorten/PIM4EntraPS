@@ -204,6 +204,7 @@ function Resolve-PimBreakGlassChangeCreate {
       PURE maker decision. Returns @{ ok; code; reason; request; expiredPrevious }.
         code: created | invalid | no-justification | no-maker | no-change | confirm-empty | open-request
       -Current is the STORED list now (store row only, not the legacy env union -- that is what is edited).
+      -RecordEmpty: it is not on record that the list is empty (EMERGENCY-UNNAMED-1). Saving an empty list is a change then: it writes that down.
     #>
     [CmdletBinding()]
     param(
@@ -213,6 +214,7 @@ function Resolve-PimBreakGlassChangeCreate {
         [string]$Maker,
         [string]$Justification,
         [switch]$ConfirmEmpty,
+        [switch]$RecordEmpty,
         [datetime]$NowUtc = [datetime]::UtcNow,
         [int]$TtlHours = -1
     )
@@ -239,7 +241,7 @@ function Resolve-PimBreakGlassChangeCreate {
         return (& $out $false 'confirm-empty' 'an EMPTY break-glass list removes the protection from every emergency account. Send confirmEmpty=true if that is really the intent.' $null $prev)
     }
     $diff = Get-PimBreakGlassListDiff -Current $cur -Proposed $new
-    if (-not $diff.changed) { return (& $out $false 'no-change' 'the proposed list is the list already stored -- there is nothing to approve' $null $prev) }
+    if (-not $diff.changed -and -not ($RecordEmpty -and -not $new.Count)) { return (& $out $false 'no-change' 'the proposed list is the list already stored -- there is nothing to approve' $null $prev) }
     if ($TtlHours -lt 1) { $TtlHours = Get-PimBreakGlassChangeTtlHours }
     $now = $NowUtc.ToUniversalTime()
     $req = [ordered]@{
@@ -383,9 +385,10 @@ function Get-PimBreakGlassStoredListState {
     # not the hash of an empty list, and a request raised or approved against it would be meaningless.
     param([Parameter(Mandatory)][string]$ConnectionString)
     $s = Get-PimBreakGlassAccountStatus -ConnectionString $ConnectionString -NoCache
-    if ($s.storeConfigured -and -not $s.storeOk) { throw "the break-glass list cannot be read: $($s.error)" }
+    # the row itself is enough to show and change the list; whether an empty one is on record is about judging accounts (EMERGENCY-UNNAMED-1)
+    if ($s.storeConfigured -and -not $(if ($s.PSObject.Properties['rowRead']) { $s.rowRead } else { $s.storeOk })) { throw "the break-glass list cannot be read: $($s.error)" }
     $acc = @($s.storeAccounts)
-    return [pscustomobject]@{ accounts = $acc; hash = (Get-PimBreakGlassListHash -Accounts $acc) }
+    return [pscustomobject]@{ accounts = $acc; hash = (Get-PimBreakGlassListHash -Accounts $acc); listState = "$($s.listState)" }
 }
 
 function Get-PimBreakGlassChangeRequest {
@@ -424,7 +427,7 @@ function New-PimBreakGlassChangeRequest {
         return [pscustomobject]@{ ok = $false; code = 'base-changed'; reason = 'the break-glass list changed since you loaded it -- reload and make your change again'; request = $null; expiredPrevious = $null }
     }
     $rec = Get-PimBreakGlassChangeRecordRaw -ConnectionString $ConnectionString
-    $res = Resolve-PimBreakGlassChangeCreate -Existing $rec.request -Current $state.accounts -Proposed $Proposed -Maker $Maker -Justification $Justification -ConfirmEmpty:$ConfirmEmpty -NowUtc $NowUtc
+    $res = Resolve-PimBreakGlassChangeCreate -Existing $rec.request -Current $state.accounts -Proposed $Proposed -Maker $Maker -Justification $Justification -ConfirmEmpty:$ConfirmEmpty -RecordEmpty:($state.listState -eq 'unknown') -NowUtc $NowUtc
     if (-not $res.ok) { return $res }
     if (-not (Save-PimBreakGlassChangeRecord -ConnectionString $ConnectionString -Request $res.request -ExpectedRaw $rec.raw)) {
         return [pscustomobject]@{ ok = $false; code = 'conflict'; reason = 'another break-glass change request was raised at the same moment -- reload'; request = $null; expiredPrevious = $null }

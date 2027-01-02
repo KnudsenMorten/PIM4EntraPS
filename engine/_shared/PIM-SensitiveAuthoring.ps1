@@ -23,8 +23,8 @@
     * the checker approves/denies it (Set-PimApprovalDecision) -- maker != checker
       is enforced there (Test-PimApprovalSeparationOk);
     * the commit gate asks Test-PimApprovalApprovedFor for an Approved, in-window,
-      un-executed 'authoring' request keyed to the change, and latches it once
-      (Set-PimApprovalRequestExecuted) on commit. The SAME persisted store
+      un-executed 'authoring' request keyed to the change, and uses it up once,
+      in the transaction of the commit. The SAME persisted store
       (SQL pim.Settings / JSON / in-mem) and the SAME audit surface are used.
 
   This file adds NO new request schema, NO new persistence, NO new decision logic.
@@ -553,8 +553,8 @@ function Test-PimAuthoringCommitAllowed {
     #   $NowUtc   -- clock (for in-window check); defaults to UtcNow.
     #
     # Returns @{ allowed; gate; reason; sensitive; reasons[]; target; approval }.
-    # PURE -- no persistence; the caller latches the approval (Set-PimApprovalRequestExecuted)
-    # AFTER a successful commit so it can never drive a second commit.
+    # PURE -- no persistence; the caller uses the approval up in the transaction of the commit
+    # (ONE-YES-ONE-CHANGE-1), so it can never drive a second commit.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Action,

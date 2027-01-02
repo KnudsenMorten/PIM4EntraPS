@@ -625,8 +625,12 @@ function Get-PimSupportJitInstallBatches {
     # -KeepRecordedConsent (CONSENT-KEPT-1, security review 3.1.97): a run opened by the Invardia Support app -- the consent row is
     # INSERTED when there is none, never UPDATED (the consent level is the customer's; Invoke-PimSupportJitInstall refuses a different
     # level before any batch runs)
+    # -KeepWithdrawal: a run on Invardia's answer (the update job's). A withdrawal by the customer always wins: the consent row stays as it is and
+    # the batch THROWS, so the step ends before the Support user is made. The check and
+    # the consent row are one batch, the Support user is made in the next one. A withdrawal stays on record at every moment, and
+    # each run of the update job goes by it.
     param([Parameter(Mandatory)][string]$SupportAppId, [Parameter(Mandatory)][ValidateSet('none', 'troubleshoot', 'setup', 'read', 'owner')][string]$ConsentLevel,
-          [string]$UserName = 'invardia-support', [string]$SetBy = '', [switch]$KeepRecordedConsent)
+          [string]$UserName = 'invardia-support', [string]$SetBy = '', [switch]$KeepRecordedConsent, [switch]$KeepWithdrawal)
     $g = [guid]::Empty
     if (-not [guid]::TryParse("$SupportAppId".Trim(), [ref]$g) -or $g -eq [guid]::Empty) { throw "Get-PimSupportJitInstallBatches: '$SupportAppId' is not an application (client) id." }
     if (-not (Test-PimSupportJitUserName -Name $UserName)) { throw "Get-PimSupportJitInstallBatches: '$UserName' is not a safe database user name." }
@@ -638,10 +642,12 @@ function Get-PimSupportJitInstallBatches {
     [void]$b.Add((Get-PimSupportJitTableSql) + "`n" + (Get-PimSupportJitReadRoleSql))
     $by = ConvertTo-PimSupportJitSqlText -Text (ConvertTo-PimSupportJitText -Text $SetBy -Max 120)
     if ($by -eq 'NULL') { $by = "N'support-session step'" }
+    $keepW = [bool]($KeepWithdrawal -and $ConsentLevel -ne 'none'); $wd = "t.ConsentLevel = N'none' AND t.SetBy = N'$(Get-PimSupportJitWithdrawnBy)'"
     [void]$b.Add(@"
 MERGE [$s].[Consent] AS t
 USING (SELECT CAST(1 AS TINYINT) AS Id, CAST('$g' AS UNIQUEIDENTIFIER) AS SupportAppId, $(ConvertTo-PimSupportJitSqlText -Text $UserName) AS UserName, N'$ConsentLevel' AS ConsentLevel) AS v ON t.Id = v.Id
-$(if (-not $KeepRecordedConsent) { "WHEN MATCHED THEN UPDATE SET SupportAppId = v.SupportAppId, UserName = v.UserName, ConsentLevel = v.ConsentLevel, SetUtc = SYSUTCDATETIME(), SetBy = CASE WHEN v.ConsentLevel = N'none' AND t.ConsentLevel = N'none' AND t.SetBy = N'$(Get-PimSupportJitWithdrawnBy)' THEN t.SetBy ELSE $by END`n" })WHEN NOT MATCHED THEN INSERT (Id, SupportAppId, UserName, ConsentLevel, SetUtc, SetBy) VALUES (v.Id, v.SupportAppId, v.UserName, v.ConsentLevel, SYSUTCDATETIME(), $by);
+$(if (-not $KeepRecordedConsent) { "WHEN MATCHED$(if ($keepW) { " AND NOT ($wd)" }) THEN UPDATE SET SupportAppId = v.SupportAppId, UserName = v.UserName, ConsentLevel = v.ConsentLevel, SetUtc = SYSUTCDATETIME(), SetBy = CASE WHEN v.ConsentLevel = N'none' AND t.ConsentLevel = N'none' AND t.SetBy = N'$(Get-PimSupportJitWithdrawnBy)' THEN t.SetBy ELSE $by END`n" })WHEN NOT MATCHED THEN INSERT (Id, SupportAppId, UserName, ConsentLevel, SetUtc, SetBy) VALUES (v.Id, v.SupportAppId, v.UserName, v.ConsentLevel, SYSUTCDATETIME(), $by);
+$(if ($keepW) { "IF EXISTS (SELECT 1 FROM [$s].[Consent] t WHERE t.Id = 1 AND $wd) THROW 51122, 'the customer withdrew the support access here: only a new consent given by the customer brings it back. Nothing was changed.', 1;" })
 "@)
     if ($ConsentLevel -ne 'none') {
         $q = '[' + "$UserName".Replace(']', ']]') + ']'
@@ -1004,6 +1010,7 @@ function Get-PimSupportJitState {
         if ($a.PSObject.Properties['appId']) { $o.appId = "$($a.appId)".Trim().ToLowerInvariant() }
         if ($a.PSObject.Properties['userExists']) { $o.userExists = ([int]$a.userExists -eq 1) }
         if ($a.PSObject.Properties['legacyReader']) { $o.legacyReader = ([int]$a.legacyReader -eq 1) }
+        if ($a.PSObject.Properties['withdrawn'] -and $null -ne $a.withdrawn) { $o['withdrawn'] = ([int]$a.withdrawn -eq 1) }
         if ($a.PSObject.Properties['jitOpenedUtc']) { $ou = ConvertFrom-PimSupportJitUtc $a.jitOpenedUtc; $o['jitOpenedUtc'] = if ($ou) { Format-PimSupportJitUtc -Utc $ou } else { '' } }
         $o.openMarkers = [int]$a.openMarkers; $o.expiredOpen = [int]$a.expiredOpen; $o.halfDone = [int]$a.halfDone
         $o.opened24h = [int]$a.opened24h; $o.closed24h = [int]$a.closed24h
@@ -1052,6 +1059,21 @@ function Get-PimSupportJitRecordedConsentSql {
     return "IF OBJECT_ID(N'[$s].[Consent]') IS NULL SELECT CAST(N'' AS NVARCHAR(20)) ELSE EXEC sys.sp_executesql N'SELECT ISNULL((SELECT TOP 1 ConsentLevel FROM [$s].[Consent] WHERE Id = 1), N'''')';"
 }
 
+function Get-PimSupportJitWithdrawnSql {
+    <# PURE. Did the customer withdraw the support access here? One value: '1' = yes, '0' = no (also when nothing is recorded yet). Reads only. #>
+    $s = Get-PimSupportJitSchemaName
+    return "IF OBJECT_ID(N'[$s].[Consent]') IS NULL SELECT N'0' ELSE EXEC sys.sp_executesql N'SELECT CASE WHEN EXISTS (SELECT 1 FROM [$s].[Consent] WHERE Id = 1 AND ConsentLevel = N''none'' AND SetBy = N''$(Get-PimSupportJitWithdrawnBy)'') THEN N''1'' ELSE N''0'' END AS withdrawnHere';"
+}
+
+function Read-PimSupportJitWithdrawn {
+    <# Get-PimSupportJitWithdrawnSql through -Sql. Never throws. $true | $false | $null = could not be read (never taken for "no"). #>
+    param([AllowNull()][scriptblock]$Sql)
+    if (-not $Sql) { return $null }
+    try { $a = "$(& $Sql (Get-PimSupportJitWithdrawnSql))".Trim() } catch { return $null }
+    if ($a -eq '1') { return $true }; if ($a -eq '0') { return $false }
+    return $null
+}
+
 function Test-PimSupportJitConsentKept {
     <# PURE. CONSENT-KEPT-1 (security review 3.1.97): may a run opened by the Invardia Support app record -Asked? Only when nothing is
        recorded yet (-Recorded '') or it is the level already recorded -- it never changes a recorded level.
@@ -1070,8 +1092,9 @@ function Invoke-PimSupportJitInstall {
     #>
     # -KeepRecordedConsent (CONSENT-KEPT-1): a run opened by the Invardia Support app -- the recorded consent level is READ first; a
     # different one asked is REFUSED before anything runs ("the consent level is the customer's"), and the consent row is insert-only
+    # -KeepWithdrawal: see Get-PimSupportJitInstallBatches
     param([Parameter(Mandatory)][scriptblock]$Sql, [Parameter(Mandatory)][string]$SupportAppId, [Parameter(Mandatory)][ValidateSet('none', 'troubleshoot', 'setup', 'read', 'owner')][string]$ConsentLevel,
-          [string]$UserName = 'invardia-support', [string]$SetBy = '', [switch]$KeepRecordedConsent)
+          [string]$UserName = 'invardia-support', [string]$SetBy = '', [switch]$KeepRecordedConsent, [switch]$KeepWithdrawal)
     $ConsentLevel = ConvertTo-PimSupportJitLevel $ConsentLevel     # v1 owner -> setup, never widened; v5: read recorded as read
     $problems = New-Object System.Collections.Generic.List[string]
     $o = [ordered]@{ ok = $false; consented = ''; procedures = @(); readOnly = $false; userExists = $false; sqlVersion = ''; problems = @(); findings = @(); consentKept = $false }
@@ -1087,7 +1110,7 @@ function Invoke-PimSupportJitInstall {
     }
     try {
         $i = 0
-        foreach ($bt in @(Get-PimSupportJitInstallBatches -SupportAppId $SupportAppId -ConsentLevel $ConsentLevel -UserName $UserName -SetBy $SetBy -KeepRecordedConsent:$KeepRecordedConsent)) {
+        foreach ($bt in @(Get-PimSupportJitInstallBatches -SupportAppId $SupportAppId -ConsentLevel $ConsentLevel -UserName $UserName -SetBy $SetBy -KeepRecordedConsent:$KeepRecordedConsent -KeepWithdrawal:$KeepWithdrawal)) {
             $i++
             try { [void](& $Sql $bt) } catch { $problems.Add("step $i of the installation was refused: $(Get-PimSupportJitFirstLine $_)"); break }
         }

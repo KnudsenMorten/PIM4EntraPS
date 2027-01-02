@@ -281,7 +281,36 @@ try {
     $plan.users = @($djOld.principals); $djAccess = $djOld.access
     # SCHEMA-OWNER-1: at a setup the schemas come before the users, so no user of this database can ever make (and own) one
     $djOwnerCheck = ($djAccess -and $djAccess.PSObject.Properties['ownerCheck'] -and $djAccess.ownerCheck -is [bool] -and $djAccess.ownerCheck -and -not $grantsOnly)
-    if ($djOwnerCheck) {
+    # DATABASE-LOOK-1: at EVERY start, before the first change: what is in this database (counts only, read only). A database user, a role
+    # or a right PIM did not make keeps what it has, and everything goes on. Anything else that is not PIM's, or a look that did not see everything = the
+    # steps that make users, give rights and sign wait, and this run says how many of what. It takes nothing away. The answer is kept for the customer's Health page, with the names, and goes to Invardia as counts.
+    $lkq = { param($csx, $sql) $c0 = $conn.CreateCommand(); $c0.CommandText = $sql; $c0.CommandTimeout = 120
+             $rd0 = $c0.ExecuteReader(); $rows0 = New-Object System.Collections.Generic.List[object]
+             while ($rd0.Read()) { $o0 = [ordered]@{}; for ($i0 = 0; $i0 -lt $rd0.FieldCount; $i0++) { $o0[$rd0.GetName($i0)] = $(if ($rd0.IsDBNull($i0)) { $null } else { $rd0.GetValue($i0) }) }; $rows0.Add([pscustomobject]$o0) }
+             $rd0.Close(); $rows0.ToArray() }
+    $lookNames = @(@($plan.users | ForEach-Object { "$($_.name)" }) + @("$(if ($djAccess) { $djAccess.updaterUserName })") | Where-Object { $_ })
+    foreach ($try in 1, 2) { $look = Invoke-PimSqlAccessLook -Query $lkq -UserNames $lookNames; if ($look.read) { break } }
+    foreach ($l in @($look.lines)) { Say $l $(if ($look.goOn) { 'DarkGray' } else { 'Yellow' }) }
+    $lookStop = -not $look.goOn
+    $held = [System.Collections.Generic.List[string]]::new(); $heldUsers = @(); $heldAsked = 0; $look2 = $null
+    # a trigger PIM did not make: nothing that changes the database runs here until somebody looked at it, and the record of the look is written by a
+    # user with a small right (Open-PimSqlRecordWriter). Every later step that writes has to ask $dataHold
+    $dataHold = [bool]($lookStop -and $look.triggers); $heldData = 'the templates, the features and people named at setup, and the names of the parts'
+    if ($lookStop) {
+        Say "WAITS: the steps that make users, give rights and sign. $($look.reason). $(if ($dataHold) { 'So do the upgrade of the database and the steps that write data.' } else { 'Every other step goes on.' })" 'Yellow'
+        $heldUsers = @($plan.users); $plan.users = @()
+    }
+    if ($dataHold) {
+        # named in full on the page, also by a run for one part only; such a run fails when its own part waits (below)
+        $held.Add('the upgrade of the database (its tables, procedures and statistics)'); $held.Add($heldData)
+        if (-not $grantsOnly -and -not $supportOnly) { $heldAsked++ }
+        if ($supportOnly -or $slAsk.asked) { $held.Add('taking the earlier standing right of Invardia support away'); $heldAsked++ }
+        if ($sqAsk.asked) { $held.Add('the way Invardia support reads the database'); $heldAsked++ }
+        # a SuperAdmin's yes stays as it is, and is carried out by a later run
+        $oyWaits = $null; try { $oyWaits = Get-PimSqlOldUpdaterYes -ConnectionString $cs } catch { $oyWaits = $null }
+        if ($oyWaits) { $held.Add('a yes that was given to take the rights of an earlier user of the update job away'); Say 'WAITS: a yes of a SuperAdmin, for an earlier user of the update job. It stays, and a later run carries it out.' 'Yellow' }
+    }
+    if ($djOwnerCheck -and -not $dataHold) {
         try { $cmd = $conn.CreateCommand(); $cmd.CommandText = (Get-PimSqlStoreSchemaSql); [void]$cmd.ExecuteNonQuery() }
         catch { Say "FAILED the database schemas: $($_.Exception.Message)" 'Red'; $failed++ }
     }
@@ -308,6 +337,17 @@ try {
     $r.Close()
     }
 
+    # users that wait for the look: read only. Not there or not as asked = this run did not do what it was asked, and says so at its end
+    if ($heldUsers.Count) {
+        Step 'verify (read only: making users waits)'
+        try {
+            $cmd = $conn.CreateCommand(); $cmd.CommandText = (Get-PimSqlBootstrapVerifyQuery -Names ($heldUsers | ForEach-Object { $_.name })); $r = $cmd.ExecuteReader()
+            try { while ($r.Read()) { $seen[[string]$r['name']] = @{ sid = [string]$r['sid']; roles = [string]$r['roles'] } } } finally { $r.Close() }
+        } catch { Say "the users could not be read ($($_.Exception.Message)) -- they count as not there" 'Yellow' }
+        $heldOpen = @($heldUsers | Where-Object { $g0 = $seen[$_.name]; $h0 = @("$($g0.roles)".Split(',') | ForEach-Object { "$_".Trim() }); -not $g0 -or "$($g0.sid)" -ine $_.sid -or @($_.roles | Where-Object { $h0 -notcontains "$_" }).Count })
+        if ($heldOpen.Count) { $held.Add("$($heldOpen.Count) database user(s) and their roles"); $heldAsked++; Say "WAITS: $(@($heldOpen | ForEach-Object { $_.name }) -join ', ') -- not there yet, or not in the role(s) asked for" 'Yellow' }
+        else { Say "the $($heldUsers.Count) user(s) asked for are there, with their roles" 'DarkGray' }
+    }
     foreach ($u in @($plan.users)) {
         $got = $seen[$u.name]
         if (-not $got) { Say "MISSING after apply: $($u.name)" 'Red'; $failed++; continue }
@@ -330,6 +370,7 @@ try {
     # refuses anything this job's own list uses, any id-pim-* user, a built-in or non-Entra user, a schema owner, a user with an
     # explicit permission; the only statement is DROP USER [name]; each is read back as gone. A refusal is reported, the rest go.
     $duRaw = "$($env:PIM_DBINIT_DROP_USERS)".Trim()
+    if ($lookStop -and $duRaw) { $duRaw = ''; $held.Add('taking away the database users of parts that got a new identity'); $heldAsked++ }   # it needs the new users first
     if (-not $failed -and $duRaw -and (& $runStep 'drop-old-users')) {
         Step 'drop-old-users'
         try {
@@ -355,6 +396,7 @@ try {
     # ---- THE BASE SCHEMA, on the same connection, as the server's Entra admin -------------------
     # Only after the users verify: if the principals are wrong there is no point creating tables
     # nothing can read.
+    if ($dataHold) { $schemaFiles = @() }   # it waits (said above)
     if (-not $failed -and @($schemaFiles).Count) {
         Step 'base schema'
         # 🔴 THE PRECONDITION THAT MAKES THIS SAFE, CHECKED AS A FACT RATHER THAN ASSUMED.
@@ -414,7 +456,7 @@ try {
     # core tables, the shipped file behind the store-aware guard, the conformance
     # DDL (never a drop), re-preflight (engine/_shared/PIM-DbInitSchemaUpgrade.ps1). BEFORE statistics and the access model, so
     # the converge grants the views this step creates. A failure FAILS the job (the deploy then stops before 'code').
-    if (-not $failed -and $djUpg -and (& $runStep (Get-PimDbInitSchemaUpgradeStepId))) {   # DBINIT-STEP-FILTER: never under 'grants'
+    if (-not $failed -and -not $dataHold -and $djUpg -and (& $runStep (Get-PimDbInitSchemaUpgradeStepId))) {   # DBINIT-STEP-FILTER: never under 'grants'
         Step 'schema upgrade'
         $suQ = { param([string]$sql, [hashtable]$prm) $c6 = $conn.CreateCommand(); $c6.CommandText = $sql; $c6.CommandTimeout = 120
                  if ($prm) { foreach ($k in @($prm.Keys)) { [void]$c6.Parameters.AddWithValue("@$k", $(if ($null -eq $prm[$k]) { [DBNull]::Value } else { $prm[$k] })) } }
@@ -433,7 +475,7 @@ try {
     # same idempotent call). BEFORE the access block, so its converge grants the job roles EXECUTE on the procedure. Own
     # statements on this connection, no transaction; the async setting is read back. A refusal is a WARNING, never a failed
     # job ($failed is not touched).
-    if (-not $failed -and (& $runStep 'statistics')) {   # DBINIT-STEP-FILTER: a procedure the pipeline calls -- never under 'grants'
+    if (-not $failed -and -not $dataHold -and (& $runStep 'statistics')) {   # DBINIT-STEP-FILTER: a procedure the pipeline calls -- never under 'grants'
         Step 'statistics'
         $sq = { param($csx, $sql) $c3 = $conn.CreateCommand(); $c3.CommandText = $sql; $c3.CommandTimeout = 60
                 $rd3 = $c3.ExecuteReader(); $rows3 = New-Object System.Collections.Generic.List[object]
@@ -454,7 +496,8 @@ try {
     # PIM_DBINIT_SQL_ACCESS = '{"updaterUserName":"ca-pim-update","updaterAppId":"<client id>"}' (both optional). The
     # prerequisites (platform schema + demo tables) come first, so the signer controls every product schema and the web
     # app never needs DDL. After this, every update is applied by the updater alone -- nothing routine needs the admin group.
-    if (-not $failed -and "$($env:PIM_DBINIT_SQL_ACCESS)".Trim()) {
+    if ($lookStop -and ($djFactsAlone -or "$($env:PIM_DBINIT_SQL_ACCESS)".Trim())) { $held.Add('renewing the rights of the parts of PIM Manager and the two signed procedures'); if ($grantsOnly) { $heldAsked++ } }
+    if (-not $failed -and -not $lookStop -and "$($env:PIM_DBINIT_SQL_ACCESS)".Trim()) {
         Step 'least-privilege access'
         try {
             $sa = if ($djAccess) { $djAccess } else { "$($env:PIM_DBINIT_SQL_ACCESS)".Trim() | ConvertFrom-Json }   # unreadable JSON: thrown here, as before
@@ -480,7 +523,7 @@ try {
                     elseif ($ag.converge) { Say "grants only: nothing converged: $($ag.converge.reason)" 'Yellow' }
                 }
             } else {
-            $ar = Invoke-PimSqlAccessInstall -Query $q -Exec $x -UpdaterUserName "$($sa.updaterUserName)" -UpdaterAppId "$($sa.updaterAppId)" -UpdaterNoDbOwner:$saNoOwner -WithPrerequisites -SetupGate:("$($sa.mode)" -eq 'setup')
+            $ar = Invoke-PimSqlAccessInstall -Query $q -Exec $x -UpdaterUserName "$($sa.updaterUserName)" -UpdaterAppId "$($sa.updaterAppId)" -UpdaterNoDbOwner:$saNoOwner -KnownNames $lookNames -WithPrerequisites -SetupGate:("$($sa.mode)" -eq 'setup')
             if ($ar.skipped) { Say "least-privilege access NOT installed: $($ar.reason)" 'Yellow' }
             else {
             Say ("access model installed: signer $($ar.signer) (expires $($ar.signerExpiry)), " +
@@ -508,7 +551,7 @@ try {
     }
     # ---- ACCESS FACTS (SQL-VA-BASELINE-1): the read-only signed procedure of THIS version, where the access model is installed. The access
     # block above does the same when it runs. Telemetry: a refusal is said, never fails the job.
-    if (-not $failed -and $djFactsAlone -and (& $runStep 'access-facts')) {
+    if (-not $failed -and -not $lookStop -and $djFactsAlone -and (& $runStep 'access-facts')) {
         Step 'access facts procedure'
         $afq = { param($csx, $sql) $c5 = $conn.CreateCommand(); $c5.CommandText = $sql; $c5.CommandTimeout = 120
                  $rd5 = $c5.ExecuteReader(); $rows5 = New-Object System.Collections.Generic.List[object]
@@ -519,10 +562,19 @@ try {
             $afHas = @(& $afq '' "SELECT CASE WHEN OBJECT_ID(N'pim.usp_ApplyAccess') IS NULL OR DATABASE_PRINCIPAL_ID(N'pim_updater') IS NULL THEN 0 ELSE 1 END AS n;")[0]
             if ("$($afHas.n)" -ne '1') { Say 'access facts procedure: the access model is not installed here -- nothing to do' 'DarkGray' }
             else {
-                $af = Invoke-PimSqlAccessFactsInstall -Query $afq -Exec $afx
-                if ($af.ok) { Say "access facts procedure: this version, signed by $($af.signer)" 'Green' } else { Say "access facts procedure: not proven ($(@($af.problems) -join '; '))" 'Yellow' }
+                # OWN-PLACE-1: both signed procedures in their own schema, with the two refusals for the update job
+                $af = Invoke-PimSqlAccessOwnPlace -Query $afq -Exec $afx
+                if ($af.ok) { Say "signed procedures: this version, in their own schema, signed by $($af.signer)" 'Green' } else { Say "signed procedures: not proven ($(@($af.problems) -join '; '))" 'Yellow' }
             }
         } catch { Say "access facts procedure: not checked ($((("$($_.Exception.Message)") -split "`n")[0]))" 'Yellow' }
+    }
+    # DATABASE-LOOK-1, once more before the steps that write data: they wait for a trigger PIM did not make (also when nobody can say whether there
+    # is one). Anything else it finds is only said and kept.
+    if (-not $dataHold -and -not $supportOnly -and -not $grantsOnly) {
+        foreach ($try in 1, 2) { $look2 = Invoke-PimSqlAccessLook -Query $lkq -UserNames $lookNames; if ($look2.read) { break } }
+        if (-not $look2.goOn) { Say "database look, before data is written: $($look2.reason)" 'Yellow' }
+        $dataHold = [bool]$look2.triggers
+        if ($dataHold) { $held.Add($heldData); $heldAsked++; Say 'WAITS: the steps that write data' 'Yellow' }
     }
     # ---- POLICY TEMPLATES (2026-09-12: "move templates to sql") ---------------------------------
     # The engine reads PIM policy templates from pim.Settings 'PolicyTemplates' ONLY. A fresh store gets
@@ -530,7 +582,7 @@ try {
     # shipped version they came from are upgraded to the new shipped content (audited), CUSTOMISED ones are
     # kept and flagged TEMPLATE-UPGRADE-AVAILABLE, new shipped templates are seeded (BUG-55 semantics,
     # Update-PimPolicyTemplateStore). Verified by read-back.
-    if (-not $failed -and (& $runStep 'policy-templates')) {   # DBINIT-STEP-FILTER: rows the running jobs read -- never under 'grants'
+    if (-not $failed -and -not $dataHold -and (& $runStep 'policy-templates')) {   # DBINIT-STEP-FILTER: rows the running jobs read -- never under 'grants'
         Step 'policy templates'
         try {
             . (Join-Path $solRoot 'engine/_shared/PIM-PolicyBaseline.ps1')
@@ -546,7 +598,7 @@ try {
     # pim.Settings 'MailTemplates' is seeded from the shipped templates/mail here; unedited entries follow a
     # newer shipped body, edited ones are kept, and the retired MailTemplateOverrides setting is merged in
     # ONCE (additive, audited). The engine and the Manager both read only this store.
-    if (-not $failed -and (& $runStep 'mail-templates')) {   # DBINIT-STEP-FILTER: rows the running jobs read -- never under 'grants'
+    if (-not $failed -and -not $dataHold -and (& $runStep 'mail-templates')) {   # DBINIT-STEP-FILTER: rows the running jobs read -- never under 'grants'
         Step 'mail templates'
         try {
             . (Join-Path $solRoot 'engine/_shared/PIM-MailTemplateStore.ps1')
@@ -563,7 +615,7 @@ try {
     # DEPLOY HOST, which in this topology cannot be opened, and unlike the mail sender that step
     # HALTS the deploy. Users, schema and gates are the three things a store needs before anything
     # works, all three were host-side, and all three move in here together.
-    if (-not $failed -and "$($env:PIM_DBINIT_FEATURE_GATES)$($env:PIM_DBINIT_FEATURE_DISABLE)".Trim()) {
+    if (-not $failed -and -not $dataHold -and "$($env:PIM_DBINIT_FEATURE_GATES)$($env:PIM_DBINIT_FEATURE_DISABLE)".Trim()) {
         Step 'feature gates'
         $enable  = @("$($env:PIM_DBINIT_FEATURE_GATES)".Split(',')  | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
         $disable = @("$($env:PIM_DBINIT_FEATURE_DISABLE)".Split(',') | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
@@ -614,7 +666,12 @@ try {
     # from -- the fourth thing in this deploy to need moving inside, after the users, the schema and
     # the feature gates. Without it the named SuperAdmins simply are not SuperAdmins (DATA-PIM-001: the
     # grants are rows in pim.AccessGrant by object id; there is no environment fallback).
-    if (-not $failed -and "$($env:PIM_DBINIT_MANAGER_ACCESS)".Trim()) {
+    # The procedure the next two steps run as dbo is written again from this release's text first. An older text is normal, so it is no finding.
+    if (-not $dataHold -and -not $failed -and -not $grantsOnly -and -not $supportOnly -and ("$($env:PIM_DBINIT_MANAGER_ACCESS)".Trim() -or "$([Environment]::GetEnvironmentVariable((Get-PimFirstAdminVaultEnvName)))".Trim())) {
+        $ota = Write-PimSqlOwnTextAgain -Names 'pim.usp_AccessGrantSet' -Query $lkq -Exec { param($csx, $sql) $c0 = $conn.CreateCommand(); $c0.CommandText = $sql; $c0.CommandTimeout = 120; [void]$c0.ExecuteNonQuery() }
+        if ($ota) { Say "FAILED: the procedure that gives access could not be written again: $ota" 'Red'; $failed++ }
+    }
+    if (-not $failed -and -not $dataHold -and "$($env:PIM_DBINIT_MANAGER_ACCESS)".Trim()) {
         Step 'manager access'
         try {
             $incoming = @("$($env:PIM_DBINIT_MANAGER_ACCESS)".Trim() | ConvertFrom-Json)
@@ -662,6 +719,7 @@ try {
     # secret + read back 404, remove this identity's grant when it may (else the installer / the updater does), and record
     # pim.Settings FirstAdminSeed. Full runs only (never under 'grants'). No secret = nothing to do.
     $faVaultId = "$([Environment]::GetEnvironmentVariable((Get-PimFirstAdminVaultEnvName)))".Trim()
+    if ($dataHold) { $faVaultId = '' }   # it waits (said above); the secret stays
     if (-not $failed -and -not $grantsOnly -and $faVaultId) {
         Step 'first superadmin'
         try {
@@ -726,7 +784,7 @@ try {
     # private store that write cannot be made from the deploy host, so it is handed in here as
     # PIM_DBINIT_UPDATE_SEED. One implementation (Invoke-PimUpdateStateDeploySeed): a REAL run record is never
     # replaced, and a read failure writes nothing. A REPORTING record: its failure is a warning, never a failed job.
-    if (-not $failed -and "$($env:PIM_DBINIT_UPDATE_SEED)".Trim()) {
+    if (-not $failed -and -not $dataHold -and "$($env:PIM_DBINIT_UPDATE_SEED)".Trim()) {
         Step 'update ring record'
         try {
             . (Join-Path $solRoot 'engine/_shared/PIM-UpdateState.ps1')
@@ -752,7 +810,7 @@ try {
     # other key of the record is kept; a read failure fails (never overwrites an unread record); READ BACK, else the job fails
     # -- and the mover does not clean up the old identity.
     $inRaw = "$([Environment]::GetEnvironmentVariable((Get-PimInstallNamesDbInitSettingName)))".Trim()
-    if (-not $failed -and $inRaw -and (& $runStep 'install-names')) {
+    if (-not $failed -and -not $dataHold -and $inRaw -and (& $runStep 'install-names')) {
         Step 'install names'
         try {
             $inAsk = ConvertTo-PimInstallNamesIdentityAsk -Value $inRaw
@@ -772,7 +830,7 @@ try {
     # procedure, the customer-facing audit view), PIM's 15 views, the read identity's database user and EXACTLY its rights
     # (SELECT on the views, EXECUTE on the journal + the read-only state procedure, VIEW DEFINITION, DENY on PIM's base schemas).
     # Then ALL of it is read back (Invoke-PimSupportQueryDeploy). Nothing here touches the server's network settings.
-    if (-not $failed -and $sqAsk.asked -and (& $runStep (Get-PimSupportQueryNames).dbinitStep)) {
+    if (-not $failed -and -not $dataHold -and $sqAsk.asked -and (& $runStep (Get-PimSupportQueryNames).dbinitStep)) {
         Step 'support-read'
         if (-not $sqAsk.ok) { Say "support-read REFUSED: $($sqAsk.reason)" 'Red'; $failed++ }
         else {
@@ -797,7 +855,7 @@ try {
     # precondition is checked again inside the one batch that drops the membership; it is read back, audited, and the answer recorded for the updater (pim.Settings
     # SupportLegacyOwner), which tells Invardia. A REMOVAL step: never in a grants-only run. Its problem is a yellow line,
     # never a failed job (the other steps did their work). LAST: after every other step of this run.
-    if (-not $failed -and ($slAsk.asked -or -not $slAsk.ok) -and (& $runStep (Get-PimSupportLegacyOwnerStepId))) {
+    if (-not $failed -and -not $dataHold -and ($slAsk.asked -or -not $slAsk.ok) -and (& $runStep (Get-PimSupportLegacyOwnerStepId))) {
         Step 'support-legacy-owner'
         if (-not $slAsk.ok) { Say "support-legacy-owner: $($slAsk.reason)" 'Yellow' }
         else {
@@ -813,14 +871,15 @@ try {
             } catch { Say "support-legacy-owner: not done ($($_.Exception.Message)) -- the standing db_owner stays; the updater asks again" 'Yellow' }
         }
     }
-    # UPDATER-TWO-USERS-1: a SuperAdmin's yes on the page to take the rights of one earlier user of the update job away. No yes = nothing
-    if (-not $failed -and -not $supportOnly -and -not $grantsOnly -and (Get-Command Invoke-PimSqlOldUpdaterYes -ErrorAction SilentlyContinue)) {
+    # UPDATER-TWO-USERS-1: a SuperAdmin's yes on the page to take the rights of one earlier user of the update job away. No yes = nothing. Also after a
+    # problem above, and when the look found something: that user can be what it found. Only a trigger PIM did not make holds it: the yes stays
+    if (-not $dataHold -and -not $supportOnly -and -not $grantsOnly -and (Get-Command Invoke-PimSqlOldUpdaterYes -ErrorAction SilentlyContinue)) {
         $oy = Invoke-PimSqlOldUpdaterYes -ConnectionString $cs
         if ($oy.line) { Say $oy.line $(if ($oy.state -eq 'done') { 'Green' } else { 'Yellow' }) }
     }
     # SCHEMA-OWNER-1: how the database's protection is NOW, after every step. This job sees every right; the update job may not, so it uses
     # the answer this leaves (Get-PimSqlRightsCheckSql).
-    if (-not $supportOnly -and (Get-Command Invoke-PimSqlStoreCheck -ErrorAction SilentlyContinue)) {
+    if (-not $dataHold -and -not $supportOnly -and (Get-Command Invoke-PimSqlStoreCheck -ErrorAction SilentlyContinue)) {
         $dc = Invoke-PimSqlStoreCheck -ConnectionString $cs -Query { param($c0, $q0) @(Invoke-PimSqlQuery -ConnectionString $c0 -Sql $q0) }
         if (@($dc.lines).Count) { foreach ($l in @($dc.lines)) { Say $l 'Yellow' } } else { Say "database check: $($dc.state)" 'DarkGray' }
     }
@@ -832,12 +891,21 @@ try {
         if ($soA -eq 'ok') { Say "verified: PIM's database schemas belong to dbo" 'Green' }
         else { Say "NOT FINISHED: PIM's database schemas must belong to dbo -- $(if ($soA) { $soA } else { 'no answer' }). Run setup again: this job puts it right; if it still says so, send this log to Invardia support." 'Red'; $failed++ }
     }
+    # DATABASE-LOOK-1: the look is kept for the customer's own page, with what waits for it; also a good one, so that the line there goes away
+    if (-not $supportOnly -and (-not $grantsOnly -or -not $look.ok)) {
+        $lookKept = $(if ($look2 -and ($dataHold -or -not $lookStop)) { $look2 } else { $look })
+        $lkWhy = Save-PimSqlDatabaseLook -ConnectionString $cs -Look $lookKept -Held @($held.ToArray()) -SmallRight:$dataHold -UserNames $lookNames
+        if ($lkWhy) { Say "database look: not kept or not reported: $lkWhy" 'Yellow' }
+    }
 } finally {
     try { $conn.Close() } catch { }
 }
 
+if ($heldAsked) { Say "NOT FINISHED: this waits until somebody looked at what PIM did not make: $(@($held.ToArray()) -join '; '). The page Health of PIM Manager says what it is and what to do." 'Red'; $failed++ }
+if ($heldAsked -and $grantsOnly) { Step 'grants only: NOT done; it waits' }
+if ($heldAsked -and $supportOnly) { Step 'one step only: NOT done; it waits' }
 if ($failed) { Step "FAILED ($failed problem(s))"; exit 1 }
 if ($grantsOnly) { Step "grants only: done ($(@($stepPlan.run) -join ', ')); every other step waits for the run end" }
 if ($supportOnly) { Step "one step only: done ($(Get-PimSupportLegacyOwnerStepId)); no other step ran"; exit 0 }
-Step 'done -- every principal created and verified'
+Step $(if ($held.Count) { "done, except what waits: $(@($held.ToArray()) -join '; ')" } else { 'done -- every principal created and verified' })
 exit 0

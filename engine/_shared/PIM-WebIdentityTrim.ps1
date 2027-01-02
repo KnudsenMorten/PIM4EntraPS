@@ -478,7 +478,7 @@ function Invoke-PimSqlLeastPrivilegeCheck {
         if ($appId -notmatch '^[0-9a-f-]{36}$') { $o.supportOwner = 'n/a'; $lines.Add(@{ level = 'info'; text = 'no support access module and no Support app known -- the Support user was not checked' }) }
         else {
             try {
-                $f = "$(& $SqlScalar 'EXEC [pim].[usp_AccessFacts] @AppIds = @a;' @{ a = $appId })".Split('|')
+                $f = "$(& $SqlScalar "DECLARE @pimFacts NVARCHAR(100) = CASE WHEN OBJECT_ID(N'pimaccess.usp_AccessFacts') IS NOT NULL THEN N'[pimaccess].[usp_AccessFacts]' ELSE N'[pim].[usp_AccessFacts]' END; EXEC @pimFacts @AppIds = @a;" @{ a = $appId })".Split('|')
                 if ($f.Count -lt 4 -or $f[0] -ne 'v1' -or $f[1] -ne '1') { $o.supportOwner = 'unread'; $lines.Add(@{ level = 'warn'; text = 'the access facts could not see the database users -- the Support user was not judged (nothing changes)' }) }
                 elseif ([int]$f[3] -gt 0) { $held = 'and this install has no time-limited support access (no session can be open)'; $o.readClasses += 'sql-support-owner' }
                 else { $o.supportOwner = 'clean'; $o.readClasses += 'sql-support-owner'; $lines.Add(@{ level = 'info'; text = 'the Support user holds no db_owner' }) }
@@ -501,7 +501,7 @@ function Invoke-PimSqlLeastPrivilegeCheck {
     foreach ($n in @($CandidateUsers)) {
         if (-not "$n".Trim()) { continue }
         $f = $null
-        try { $f = "$(& $SqlScalar 'EXEC [pim].[usp_AccessFacts] @DbUserName = @n;' @{ n = "$n" })".Split('|') }
+        try { $f = "$(& $SqlScalar "DECLARE @pimFacts NVARCHAR(100) = CASE WHEN OBJECT_ID(N'pimaccess.usp_AccessFacts') IS NOT NULL THEN N'[pimaccess].[usp_AccessFacts]' ELSE N'[pim].[usp_AccessFacts]' END; EXEC @pimFacts @DbUserName = @n;" @{ n = "$n" })".Split('|') }
         catch { $seeOk = $false; $lines.Add(@{ level = 'warn'; text = "the database users could not be looked up ($(& $short $_)) -- none listed this run" }); break }
         if ($f.Count -lt 6 -or $f[0] -ne 'v1' -or $f[1] -ne '1') { $seeOk = $false; $lines.Add(@{ level = 'warn'; text = 'the access facts procedure could not see the database users -- none listed this run' }); break }
         $checked++

@@ -22,6 +22,7 @@
   Needs PIM-EnvSuperAdminBind.ps1 (Get-PimEsbPlan, Resolve-PimEsbAnswer, the lookup paths).
 #>
 Set-StrictMode -Off
+if (-not (Get-Command Resolve-PimOwnerId -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-OwnerIdentity.ps1') }   # TYPED-OWNER-1: an owner is one person
 
 function Get-PimDobSettingName { <# PURE. LITERAL. #> return 'DepartmentOwnerBinding' }
 function Get-PimDobSource { <# PURE. LITERAL. Where the bound names come from. #> return 'PIM-Definitions-Departments.Owners' }
@@ -30,7 +31,7 @@ function ConvertTo-PimDobNames {
     <# PURE. An owners text ("a@x; b@x, c@x | d@x") -> distinct lower-case names that look like an address (the owner rule of
        Get-PimOwnerIdentityList). #>
     param([AllowNull()][AllowEmptyString()][string]$Owners)
-    return @("$Owners" -split '[|;,\s]+' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -match '^[^@\s]+@[^@\s]+$' } | Sort-Object -Unique)
+    return @(Split-PimOwnerAddresses $Owners | Sort-Object -Unique)
 }
 
 function Get-PimDobRowValue {
@@ -110,7 +111,13 @@ function Resolve-PimDobLookup {
         try { $ans = & $Graph 'GET' (Get-PimEsbMailLookupPath -Name $Name) $null }
         catch { $ans = $(if ("$($_.Exception.Message)" -match $nf) { $null } else { @{ error = 'lookup failed' } }) }
     }
-    return (Resolve-PimEsbAnswer -Name $Name -Answer $ans)
+    $r = Resolve-PimEsbAnswer -Name $Name -Answer $ans
+    if ($r.ok) {   # TYPED-OWNER-1: never linked to another account than the one that was chosen
+        $rec = Read-PimOwnerRecord
+        if (-not $rec.ok) { return @{ ok = $false; objectId = ''; code = 'lookup-failed' } }
+        if ((Get-PimOwnerVerdict -Address $Name -Id "$($r.objectId)" -Map $rec.map -TenantId (Get-PimOwnerTenant)) -eq 'other') { return @{ ok = $false; objectId = ''; code = 'other-account' } }
+    }
+    return $r
 }
 
 function Invoke-PimDobBind {

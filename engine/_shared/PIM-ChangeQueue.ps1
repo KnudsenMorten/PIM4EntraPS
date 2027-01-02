@@ -242,3 +242,216 @@ function Get-PimQueueVocabulary {
         Terminal = @('applied','failed','discarded')
     }
 }
+
+# ---- KEEP-NEWER-QUEUE-1: a queued change is written on the line as it is NOW -----------------------------------------
+function ConvertTo-PimQueueFieldText {
+    # PURE. One value of a line as text that can be compared: a moment in UTC, '' for nothing.
+    param([AllowNull()][object]$Value)
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [datetime]) { return $(if ($Value.Kind -eq [DateTimeKind]::Local) { $Value.ToUniversalTime() } else { $Value }).ToString('yyyy-MM-ddTHH:mm:ss.fffffff', [Globalization.CultureInfo]::InvariantCulture) }
+    if ($Value -is [string] -or $Value -is [ValueType]) { return "$Value".Trim() }
+    return ($Value | ConvertTo-Json -Depth 8 -Compress)
+}
+
+function Get-PimQueueField {
+    # PURE. One field of a line (or $null for no line), as text.
+    param([AllowNull()][object]$Line, [Parameter(Mandatory)][string]$Name)
+    if ($null -eq $Line) { return '' }
+    $p = $Line.PSObject.Properties[$Name]; if ($p) { return (ConvertTo-PimQueueFieldText $p.Value) }
+    return ''
+}
+
+function Test-PimQueueOffboards {
+    <# PURE. Does this waiting change switch the person of this line off, and is that not so on the line yet? A change that was closed as "not done, because ..." waits no more. #>
+    param([Parameter(Mandatory)][object]$Change, [AllowNull()][object]$Row)
+    if ("$($Change.entity)" -ne 'Account-Definitions-Admins' -or "$($Change.op)" -ne 'Update' -or $null -eq $Change.payload) { return $false }
+    if ("$($Change.status)" -notin 'pending', 'committed', 'applying', 'failed') { return $false }
+    if ("$($Change.status)" -eq 'failed' -and "$($Change.lastError)" -like 'not done, because*') { return $false }
+    $status = Get-PimQueueField $Change.payload 'AccountStatus'
+    if ($status -in 'Disabled', 'Revoked', 'Removed', 'Deleted' -and $status -ine (Get-PimQueueField $Row 'AccountStatus')) { return $true }
+    $day = Get-PimQueueField $Change.payload 'AutoDisableDate'
+    if (-not $day -or $day -eq (Get-PimQueueField $Row 'AutoDisableDate')) { return $false }
+    $asked = [datetime]::UtcNow; try { $asked = [datetimeoffset]::Parse((ConvertTo-PimQueueFieldText $Change.enqueuedUtc), [Globalization.CultureInfo]::InvariantCulture, 'AssumeUniversal').UtcDateTime } catch { }
+    try { $end = ConvertTo-PimEndDateUtc -Value $Change.payload.AutoDisableDate } catch { return $true }   # nobody can read it: it may be one
+    return ($null -ne $end -and $end -le $asked.AddMinutes(5))
+}
+
+function Test-PimQueueByAdministrator {
+    <# PURE. Was this change of an account's end or status made by an administrator, as the change journal has it? An owner of a department, a job and an unknown author are not. #>
+    param([AllowEmptyString()][string]$Source, [AllowEmptyString()][string]$By, [bool]$AsOwner)
+    if ($AsOwner -or -not $By.Trim() -or $By -match '^\s*system') { return $false }
+    if ($Source -in 'gui', 'undo', 'restore') { return $true }
+    return ($Source -eq 'queue' -and $By -match '[@\\]')   # a change of a person that went through the list of changes; a job has no address
+}
+
+function Get-PimQueueWas {
+    <#
+      PURE. The line as the person had it when the change was queued, for every entry, also one that an older version queued: -Later is
+      what the change journal has about this line since then, oldest first: { before; after; soon; older; by; at }. soon = within seconds
+      of the queueing (two clocks); older = written by a change that was queued before this one, so it is no newer decision.
+      Returns @{ was; by; at; takenBack }: was = $null when there was no line; by / at = who changed the line last since then;
+      takenBack = who took the place back since then (Action became Remove), as text, '' = nobody; ended = the request portal ended its own
+      hours on the line at the promised moment, which nobody decided (an end before that moment is somebody's decision);
+      endBy / statusBy = the last change of the end / the status that an administrator made ({ line; by; at }), $null = no administrator did.
+    #>
+    param([Parameter(Mandatory)][object]$Change, [AllowNull()][object]$Now, [AllowEmptyCollection()][object[]]$Later = @())
+    if (-not $Later.Count) { return @{ was = $Now; by = ''; at = ''; takenBack = ''; ended = $false } }
+    $states = @(, $Later[0].before) + @($Later | ForEach-Object { , $_.after }); $at = 0
+    # the queued line holds every field as it was read, so a state that differs in another field than the ones that are asked for is not the one
+    $same = { param($s) if ($null -eq $s) { return $false }
+        foreach ($p in $Change.payload.PSObject.Properties) { if ($p.Name -notin 'AccountStatus', 'AutoDisableDate', 'LeftBy', 'LeftUtc', 'Action' -and (Get-PimQueueField $s $p.Name) -cne (ConvertTo-PimQueueFieldText $p.Value)) { return $false } }; return $true }
+    if ("$($Change.op)" -ne 'Create' -and $null -ne $Change.payload -and -not (& $same $states[0])) {
+        for ($i = 1; $i -lt $states.Count; $i++) { if (($Later[$i - 1].soon -or $null -eq $states[0]) -and (& $same $states[$i])) { $at = $i; break } }
+    }
+    $was = $states[$at]; if ($null -ne $was) { $was = $was | Select-Object * }
+    $o = @{ was = $was; by = ''; at = ''; takenBack = ''; ended = $false; endBy = $null; statusBy = $null }
+    for ($i = $at; $i -lt $Later.Count; $i++) {
+        $l = $Later[$i]
+        if (-not $l.older) {
+            $o.by = "$($l.by)"; $o.at = "$($l.at)"
+            if ($null -ne $l.after -and (Test-PimQueueByAdministrator -Source "$($l.source)" -By "$($l.by)" -AsOwner ([bool]$l.asOwner))) {
+                $mine = @{ line = $l.after; by = "$($l.by)"; at = "$($l.at)" }
+                if ($null -eq $l.before -or (Get-PimQueueField $l.before 'AutoDisableDate') -ine (Get-PimQueueField $l.after 'AutoDisableDate')) { $o.endBy = $mine }
+                if ($null -eq $l.before -or (Get-PimQueueField $l.before 'AccountStatus') -ine (Get-PimQueueField $l.after 'AccountStatus')) { $o.statusBy = $mine }
+            }
+            # the portal's job writes an end that was missing: it was promised already, so nobody changed the end
+            if ("$($l.source)" -eq 'rfa-portal' -and $null -ne $o.was -and $null -ne $l.before -and -not (Get-PimQueueField $l.before 'RfaEndUtc') -and (Get-PimQueueField $l.after 'RfaEndUtc')) {
+                $o.was | Add-Member -NotePropertyName RfaEndUtc -NotePropertyValue $l.after.RfaEndUtc -Force
+            }
+            if ((Get-PimQueueField $l.after 'Action') -ieq 'Remove' -and (Get-PimQueueField $l.before 'Action') -ine 'Remove') {
+                $end = $null; try { $end = [datetimeoffset]::Parse((Get-PimQueueField $l.before 'RfaEndUtc'), [Globalization.CultureInfo]::InvariantCulture, 'AssumeUniversal').UtcDateTime } catch { }
+                if ("$($l.source)" -eq 'rfa-portal' -and $end -and $end -le ([datetime]$l.utc).AddMinutes(5)) { $o.ended = $true } else { $o.takenBack = "$($l.by) took it back on $($l.at)" }
+            }
+            continue
+        }
+        if ($null -eq $l.after) { $o.was = $null; continue }
+        if ($null -eq $o.was) { $o.was = $l.after | Select-Object *; continue }
+        foreach ($p in $l.after.PSObject.Properties) { if ((Get-PimQueueField $l.before $p.Name) -cne (ConvertTo-PimQueueFieldText $p.Value)) { $o.was | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value -Force } }
+    }
+    return $o
+}
+
+function Resolve-PimQueueWrite {
+    <#
+      PURE. What a confirmed change of a list may write now. -Now: the line as it is stored ($null = none). -Was: Get-PimQueueWas.
+      -KeptWhy: Get-PimQueueKeptWhy. -Others: the lines { key; line } on which this account stands under another name now.
+      Returns { do; key; line; why }: write (line = the whole line to store), delete, nothing (it is as asked already), or notdone (why).
+      key = the line it is about; it differs from the change's own only when the line of a person who leaves got another name.
+      Only the fields the change is about are written. A field that somebody else changed since is never written over.
+      A person who leaves: the switching off goes on when other fields changed, and when the status is another way of being off. It stops
+      only for another account under this name, or when an administrator set a status that keeps the person, moved the last day later or took it
+      away. What the owner of a department, a job or an unknown author changed there never keeps the person.
+      An end date nobody can read keeps nobody.
+    #>
+    param([Parameter(Mandatory)][object]$Change, [AllowNull()][object]$Now, [Parameter(Mandatory)][hashtable]$Was, [string]$KeptWhy = '', [AllowEmptyCollection()][object[]]$Others = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+    $new = $Change.payload; $old = $Was.was; $op = "$($Change.op)"; $key = "$($Change.key)"
+    $by = $(if ("$($Was.by)".Trim()) { " (changed by $($Was.by)$(if ("$($Was.at)") { ", $($Was.at)" }))" } else { '' })
+    $out = { param($do, $line, $why) [pscustomobject]@{ do = $do; key = $key; line = $line; why = $why } }
+    $moved = { param($f) (Get-PimQueueField $Now $f) -ine (Get-PimQueueField $old $f) }
+    $take = { param([string[]]$fields) if (-not $fields.Count) { return (& $out 'nothing' $null '') }
+        $line = $Now | Select-Object *; foreach ($f in $fields) { $line | Add-Member -NotePropertyName $f -NotePropertyValue $new.PSObject.Properties[$f].Value -Force }; return (& $out 'write' $line '') }
+    $names = @(@($(if ($null -ne $Now) { $Now.PSObject.Properties.Name })) + @($(if ($null -ne $old) { $old.PSObject.Properties.Name })) | Where-Object { $_ -and $_ -notlike '_*' } | Sort-Object -Unique)
+    $changed = @($names | Where-Object { & $moved $_ })
+
+    $given = { param($line) $v = Get-PimQueueField $line 'Action'; if ($v) { $v } else { 'Assign' } }   # no action on a line = the right is given
+
+    if ($op -eq 'Remove') {
+        if ($null -eq $Now) { return (& $out 'nothing' $null '') }
+        if ($null -eq $old) { return (& $out 'notdone' $null "this line was made after the removal was asked for$by") }
+        if ((Get-PimQueueField $Now 'Action') -ieq 'Remove' -and (& $moved 'Action')) { return (& $out 'nothing' $null '') }   # taken back meanwhile: the engine takes the access and then the line
+        # Only what decides about the access can keep the line: who, which group or role, the action, the start or the end. A note, a ring or a department never does.
+        $decides = '^(User(name|PrincipalName|Id)|ObjectId|(Target|Source)?GroupTag|Group(Name|Id)|Role(DefinitionName|DefinitionId|Name|Id)?|AdministrativeUnitTag|AUDisplayName|AzScope(Permission)?|Workload|Scope|Permissions|DataSources|Action|AccountStatus|Lifecycle|Permanent|NumOfDaysWhenExpire|AutoExtend|\w*(Start|End|Expiry|Disable|Offboard)(Date|DateTime|Utc))$'
+        $kept = @($changed | Where-Object { $_ -match $decides -and -not ($_ -eq 'Action' -and (& $given $Now) -ieq (& $given $old)) })
+        if ($kept.Count) { return (& $out 'notdone' $null "the line was changed after the removal was asked for: $($kept -join ', ')$by") }
+        return (& $out 'delete' $null '')
+    }
+    if ($null -eq $new) { return (& $out 'notdone' $null 'the change does not say what to write') }
+    $ranks = @{ 'disabled' = 1; 'revoked' = 2; 'removed' = 3; 'deleted' = 4 }
+    $rank = [int]$ranks[(Get-PimQueueField $new 'AccountStatus').ToLowerInvariant()]
+    $day = { param($line) if ($null -eq $line -or -not $line.PSObject.Properties['AutoDisableDate']) { return $null }; try { return (ConvertTo-PimEndDateUtc -Value $line.AutoDisableDate) } catch { return $null } }
+    $about = @($new.PSObject.Properties.Name | Where-Object { (Get-PimQueueField $new $_) -cne (Get-PimQueueField $old $_) })   # what this change is about
+    $askedAt = $NowUtc; try { $askedAt = [datetimeoffset]::Parse((ConvertTo-PimQueueFieldText $Change.enqueuedUtc), [Globalization.CultureInfo]::InvariantCulture, 'AssumeUniversal').UtcDateTime } catch { }
+    $newDay = & $day $new
+    # switched off by the status, or by a last day that was over when it was asked for (Offboard, also the one of an older version)
+    if ($op -eq 'Update' -and "$($Change.entity)" -eq 'Account-Definitions-Admins' -and (($rank -and ('AccountStatus' -in $about -or -not $about.Count)) -or ('AutoDisableDate' -in $about -and $newDay -and $newDay -le $askedAt.AddMinutes(5)))) {
+        $a = Get-PimQueueField $new 'UserPrincipalName'; $b = Get-PimQueueField $Now 'UserPrincipalName'
+        if ($null -eq $Now -or ($a -and $b -and $a -ine $b)) {
+            if ($Others.Count -gt 1) { return (& $out 'notdone' $null "$a stands on more than one line now: $(@($Others.key) -join ', '). Look at them and switch the account off there") }
+            if ($Others.Count -eq 1) { $key = "$($Others[0].key)"; $Now = $Others[0].line; if ($null -eq $old) { $old = $Now } }
+            elseif ($null -eq $Now) { return (& $out 'write' $new '') }   # taken off the list meanwhile: nobody keeps the person, so the account is still switched off
+            else { return (& $out 'notdone' $null "the line is about another account now: it was $a, it is $b$by. Look if $a must still be switched off") }
+        }
+        $status = Get-PimQueueField $Now 'AccountStatus'; $isRank = [int]$ranks[$status.ToLowerInvariant()]
+        $on = { param($line) (Get-PimQueueField $line 'AccountStatus') -in '', 'Enabled' }
+        # hours that were asked for in the request portal switch an account on for a while: nobody decided that the person stays
+        if ((& $on $Now) -and ($null -eq $old -or -not (& $on $old)) -and -not (Get-PimQueueField $Now 'RfaWindowEndUtc') -and $Was.statusBy -and (& $on $Was.statusBy.line)) { return (& $out 'notdone' $null "somebody switched the account on again after this was asked for (AccountStatus) (changed by $($Was.statusBy.by), $($Was.statusBy.at))") }
+        $isDay = & $day $Now; $isText = Get-PimQueueField $Now 'AutoDisableDate'; $dayMoved = & $moved 'AutoDisableDate'
+        $keeps = { param($line) $d = & $day $line; -not (Get-PimQueueField $line 'AutoDisableDate') -or ($d -and $d -gt $NowUtc) }
+        if ($dayMoved -and $isText -ne (Get-PimQueueField $new 'AutoDisableDate') -and (& $keeps $Now) -and $Was.endBy -and (& $keeps $Was.endBy.line)) {
+            return (& $out 'notdone' $null "somebody $(if ($isText) { "set the last day (AutoDisableDate) to $($isDay.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) UTC" } else { 'took the last day (AutoDisableDate) away' }) after this was asked for (changed by $($Was.endBy.by), $($Was.endBy.at))")
+        }
+        $line = $Now | Select-Object *; $n = 0
+        $put = { param($f, $v) if ((ConvertTo-PimQueueFieldText $v) -ine (Get-PimQueueField $line $f)) { $line | Add-Member -NotePropertyName $f -NotePropertyValue $v -Force; 1 } }
+        if ($rank -gt $isRank) { $n += @(& $put 'AccountStatus' $new.AccountStatus).Count }   # never milder than what is there
+        if ('AutoDisableDate' -in $about) {
+            # a last day that somebody wrote meanwhile and that is over stays; who offboarded is written beside it, with that same moment
+            $stays = $dayMoved -and $isDay -and $isDay -le $NowUtc
+            if (-not $stays) { $n += @(& $put 'AutoDisableDate' $new.AutoDisableDate).Count }
+            if ((Get-PimQueueField $new 'LeftBy') -and -not ($stays -and (Get-PimQueueField $Now 'LeftBy') -and (Get-PimQueueField $Now 'LeftUtc') -eq $isText)) {
+                $n += @(& $put 'LeftBy' $new.LeftBy).Count; $n += @(& $put 'LeftUtc' $(if ($stays) { $Now.AutoDisableDate } else { $new.LeftUtc })).Count
+            }
+        }
+        return $(if ($n) { & $out 'write' $line '' } else { & $out 'nothing' $null '' })
+    }
+    if ($op -eq 'Update' -and "$($Change.entity)" -like 'PIM-Assignments-*' -and (Get-PimQueueField $new 'Action') -ieq 'Remove') {
+        if ($KeptWhy) { return (& $out 'notdone' $null $KeptWhy) }
+        if ($null -eq $Now) { return $(if ($null -eq $old) { & $out 'write' $new '' } else { & $out 'nothing' $null '' }) }
+        if ((& $given $Now) -ieq 'Remove') { return (& $out 'nothing' $null '') }
+        if ($null -eq $old -or (& $given $Now) -ine (& $given $old)) { return (& $out 'notdone' $null "somebody gave this right again after the removal was asked for$by") }
+        return (& $take 'Action')
+    }
+    if ($op -eq 'Create' -and "$($Change.entity)" -like 'PIM-Assignments-*') {
+        # Somebody got a yes for this place. A line that said Remove when it was asked for doesn't stop it, and neither does it when the engine has
+        # finished that removal since: the line becomes the place that was asked for. Taken back after it was asked for = the newer decision stays.
+        if ($Was.takenBack) { return (& $out 'notdone' $null "$($Was.takenBack), after this place was asked for") }
+        if ((Get-PimQueueField $old 'Action') -ieq 'Remove' -or $Was.ended) {
+            if ($null -eq $Now) { return (& $out 'write' $new '') }
+            if ((Get-PimQueueField $Now 'Action') -ieq 'Remove') {
+                # the fields of the place, and nothing of the place that was there before; what else stands on the line (notes, ring) stays
+                $line = $Now | Select-Object * -ExcludeProperty 'Action', 'AssignmentType', 'UpdateExisting', 'AutoExtend', 'NumOfDaysWhenExpire', 'Permanent', 'RfaRequestId', 'RfaEndUtc', 'ApprovedBy', 'ApprovedUtc', 'SelfDelegated', 'Justification', 'RequestedUtc'
+                foreach ($p in $new.PSObject.Properties) { $line | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value -Force }
+                if (-not (Get-PimQueueField $new 'Action')) { $line | Add-Member -NotePropertyName Action -NotePropertyValue 'Assign' -Force }
+                return (& $out 'write' $line '')
+            }
+        }
+    }
+    if ($null -eq $Now) {
+        if ($null -ne $old -or $Was.at) { return (& $out 'notdone' $null "somebody took the line away after this was asked for$by") }
+        return (& $out 'write' $new '')
+    }
+    $set = @($new.PSObject.Properties.Name | Where-Object { (Get-PimQueueField $new $_) -cne (Get-PimQueueField $Now $_) })
+    if ($op -eq 'Create') {
+        if (-not $set.Count) { return (& $out 'nothing' $null '') }
+        return (& $out 'notdone' $null "there is a line with this name already, and a new line never takes its place$by")   # a new line is only for a place that is free
+    }
+    $set = @($set | Where-Object { $_ -in $about })
+    $clash = @($set | Where-Object { & $moved $_ })
+    if ($clash.Count) { return (& $out 'notdone' $null "somebody changed the same after this was asked for: $(@($clash | ForEach-Object { "$_ is '$(Get-PimQueueField $Now $_)', asked for was '$(Get-PimQueueField $new $_)'" }) -join '; ')$by") }
+    return (& $take $set)
+}
+
+function Get-PimQueueKeptWhy {
+    <#
+      PURE. A right is taken away together with switching an account off. When that was not done because the person is kept, the right stays too.
+      -Accounts: the account change of the SAME request (Add-PimSqlQueueChange ties them): { key; upn; status; why }. A removal that was asked
+      for by itself, or that an older version queued, has none and is carried out.
+      Returns why the right stays, or ''. A right that names the old account in full still goes when only the line is about another account now.
+    #>
+    param([Parameter(Mandatory)][object]$Change, [AllowEmptyCollection()][object[]]$Accounts = @())
+    $who = @('Username', 'UserPrincipalName' | ForEach-Object { Get-PimQueueField $Change.payload $_ } | Where-Object { $_ })[0]
+    if (-not $who) { return '' }
+    $own = @($Accounts | Where-Object { "$($_.upn)" -ieq $who -or "$($_.key)" -ieq $who })[0]
+    if ($null -eq $own -or "$($own.status)" -ne 'failed' -or "$($own.why)" -notlike 'not done, because*') { return '' }
+    if ($who -like '*@*' -and ("$($own.why)" -like '*another account now*' -or "$($own.why)" -like '*more than one line now*')) { return '' }
+    return "the account $who was not switched off: $("$($own.why)" -replace '^not done, because ', '')"
+}

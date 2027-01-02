@@ -12,6 +12,7 @@
   Render is split from send so it is unit-testable with no network.
 #>
 Set-StrictMode -Off
+if (-not (Get-Command Resolve-PimOwnerId -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-OwnerIdentity.ps1') }   # TYPED-OWNER-1
 if (-not (Get-Command Get-PimEngineStartsWithin -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-Wake.ps1') }   # the one text for how soon the engine starts
 
 # The notification BATCH logic (daily summary / tier 0-1 report / approval escalation /
@@ -712,6 +713,16 @@ function Send-PimNotifyMail {
         if ($kept.Count -ne $rcptList.Count) { Write-Host "  [Mail] allowlist dropped $($rcptList.Count - $kept.Count) of $($rcptList.Count) recipient(s)." -ForegroundColor DarkYellow }
         $rcptList = $kept; $rcpt = ($kept -join ';')
     }
+    # TYPED-OWNER-1: an address that was chosen as owner and belongs to another account now gets no mail of PIM Manager.
+    # Where that can't be known now (.unknown) the mail goes: one read that fails never stops the mail to everybody.
+    if ($rcptList.Count -and -not $WhatIf) {
+        $__own = Select-PimOwnerMailAddress -Addresses $rcptList -AccountState $(if (Get-Command Get-PimMailAccountState -ErrorAction SilentlyContinue) { { param($a) Get-PimMailAccountState -Address $a } } else { $null })
+        if (@($__own.dropped).Count) {
+            Write-Warning "  [Mail] not sent to $(@($__own.dropped) -join ', '): the address belongs to another account now than when this owner was chosen. Confirm the owner under Reviews & controls > Departments & owners."
+            $rcptList = @(@($__own.keep) + @($__own.unknown) | Where-Object { $_ }); $rcpt = ($rcptList -join ';')
+            if (-not $rcptList.Count) { return @{ sent = $false; recipient = ''; reason = 'the address belongs to another account now' } }
+        }
+    }
     $tpl = Get-PimNotifyTemplateText -Type $Type
     if (-not $tpl) { return @{ sent = $false; recipient = $rcpt; reason = "no template '$Type'" } }
     # §79.3 (operator 2026-09-25: "verify all emails include links to the portal"): the link is added HERE, at the one
@@ -984,7 +995,8 @@ function Test-PimTapMailReady {
       is used only for what it can genuinely answer (kill switch, disabled
       feature, allowlist, missing template).
 
-      Returns @{ ok; reason }. Never throws -- a mail-readiness probe that
+      Returns @{ ok; reason; plain }. plain = only when mail as a whole is not set up here: that in plain words, for a page
+      or a job line ('mail isn''t set up'); absent when something else is in the way. Never throws -- a mail-readiness probe that
       throws would fail the request for a reason the operator cannot action.
     #>
     param([string]$Recipient, [string]$Reason)
@@ -1026,13 +1038,13 @@ function Test-PimTapMailReady {
     }
     # MAIL-1: an SMTP relay environment has no sender MAILBOX -- it is ready when its relay record is valid.
     $tapMode = if (Get-Command Get-PimMailMode -ErrorAction SilentlyContinue) { Get-PimMailMode } else { 'sharedMailbox' }
-    if ($tapMode -eq 'none') { return @{ ok = $false; reason = 'mail is switched off for this environment (mail mode none) -- the TAP cannot be delivered' } }
+    if ($tapMode -eq 'none') { return @{ ok = $false; plain = 'mail is switched off'; reason = 'mail is switched off for this environment (mail mode none) -- the TAP cannot be delivered' } }
     if ($tapMode -eq 'smtp') {
         $relay = Get-PimSmtpRelayConfig
-        if (-not $relay.ok) { return @{ ok = $false; reason = 'the SMTP relay is not configured correctly: ' + (@($relay.errors.Values) -join ' ') } }
+        if (-not $relay.ok) { return @{ ok = $false; plain = "the mail server (SMTP relay) isn't set up correctly"; reason = 'the SMTP relay is not configured correctly: ' + (@($relay.errors.Values) -join ' ') } }
     }
     elseif (-not "$($global:PIM_MailSender)".Trim()) {
-        return @{ ok = $false; reason = 'no notification sender is configured (PIM_MailSender) -- the tenant cannot send mail at all' }
+        return @{ ok = $false; plain = "mail isn't set up"; reason = 'no notification sender is configured (PIM_MailSender) -- the tenant cannot send mail at all' }
     }
     if (-not (Get-Command Send-PimNotifyMail -ErrorAction SilentlyContinue)) {
         return @{ ok = $false; reason = 'the notification path (Send-PimNotifyMail) is not available in this runtime' }

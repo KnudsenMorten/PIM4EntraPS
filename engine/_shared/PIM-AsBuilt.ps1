@@ -1154,10 +1154,12 @@ function Get-PimAsBuiltReaderAccessSql {
     [void]$lines.Add("        SET @asbHave = SUBSTRING(@asbErr, @asbA + 1, @asbB - @asbA - 1);")
     [void]$lines.Add("        EXEC [pim].[usp_ApplyAccess] @Action = N'user', @Role = N'pim_asbuilt', @UserName = @asbHave, @AppId = '$g';")
     [void]$lines.Add("    END CATCH")
+    # OWN-PLACE-1: the procedure in its own schema where it is there, else the name in the schema pim
     return (@(
         "IF OBJECT_ID(N'pim.usp_ApplyAccess') IS NOT NULL",
-        'BEGIN'
-    ) + @($lines.ToArray()) + @(
+        'BEGIN',
+        "    DECLARE @pimApply NVARCHAR(100) = CASE WHEN OBJECT_ID(N'pimaccess.usp_ApplyAccess') IS NOT NULL THEN N'[pimaccess].[usp_ApplyAccess]' ELSE N'[pim].[usp_ApplyAccess]' END;"
+    ) + @($lines.ToArray() | ForEach-Object { $_.Replace('EXEC [pim].[usp_ApplyAccess]', 'EXEC @pimApply') }) + @(
         'END',
         'ELSE',
         'BEGIN',

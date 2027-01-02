@@ -81,10 +81,10 @@ function Send-PimAcrBuildContext {
         [Parameter(Mandatory)][string]$Path
     )
     if (-not (Test-Path -LiteralPath $Path)) { throw "Send-PimAcrBuildContext: '$Path' not found." }
-    $bytes = [System.IO.File]::ReadAllBytes($Path)
-    $null = Invoke-WebRequest -Method PUT -Uri $UploadUrl -Body $bytes -UseBasicParsing `
+    # sent from the file; the length goes out with it, as blob storage asks
+    $null = Invoke-WebRequest -Method PUT -Uri $UploadUrl -InFile $Path -UseBasicParsing `
                 -Headers @{ 'x-ms-blob-type' = 'BlockBlob' } -ContentType 'application/octet-stream'
-    $bytes.Length
+    ([System.IO.FileInfo](Get-Item -LiteralPath $Path -Force)).Length
 }
 
 function Start-PimAcrDockerBuild {

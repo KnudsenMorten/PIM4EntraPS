@@ -1035,8 +1035,7 @@ function Get-PimRevauditOwnerIndex {
     # PURE. Department rows -> @{ lower department -> owners text }: the same columns, in the same order, as the mail itself reads.
     param([AllowNull()][AllowEmptyCollection()][object[]]$Rows = @())
     $h = @{}
-    foreach ($r in @($Rows)) {
-        if ($null -eq $r) { continue }
+    foreach ($r in @(Sort-PimDepartmentLines -Rows $Rows)) {
         $n = Get-PimRevauditRowValue $r @('Department', 'DepartmentName', 'Name')
         if ($n) { $h[$n.ToLowerInvariant()] = Get-PimRevauditRowValue $r @('Owners', 'DeptOwner', 'DepartmentOwner', 'ManagerEmail') }
     }
@@ -1056,10 +1055,12 @@ function Compare-PimRevauditMailTargets {
       and added again is seen too). One entry per person that changes: @{ name; rows (as stored before); fields (one of the five
       fields); moved (the mail goes to other addresses); gone (off the list); relevel (another level can be read); added (new);
       level (the strongest); unreadable; oldTo; newTo }. -FieldsOnly: moved / oldTo / newTo are not worked out.
+      ONE-LINE-PER-ACCOUNT-1: a person is every line that means the same account, before and after. So a new line, or a line with another address, that
+      means the account of a stored line is a change to that person, judged by the stored lines. -Shared = the stored lines of the managing company.
     #>
     param([AllowNull()][AllowEmptyCollection()][object[]]$AdminsBefore = @(), [AllowNull()][AllowEmptyCollection()][object[]]$AdminsAfter = @(),
           [hashtable]$OwnersBefore = @{}, [hashtable]$OwnersAfter = @{}, [AllowNull()][AllowEmptyCollection()][string[]]$AlertsBefore = @(),
-          [AllowNull()][AllowEmptyCollection()][string[]]$AlertsAfter = @(), [switch]$FieldsOnly)
+          [AllowNull()][AllowEmptyCollection()][string[]]$AlertsAfter = @(), [AllowNull()][AllowEmptyCollection()][object[]]$Shared = @(), [switch]$FieldsOnly)
     $val = { param($r, $n) if ($r -is [System.Collections.IDictionary]) { "$($r[$n])".Trim() } elseif ($r.PSObject.Properties[$n]) { "$($r.PSObject.Properties[$n].Value)".Trim() } else { '' } }
     $group = {
         param($list)
@@ -1083,9 +1084,22 @@ function Compare-PimRevauditMailTargets {
     $around = (-not $FieldsOnly) -and ((Get-PimRevauditListText $OwnersBefore) -ne (Get-PimRevauditListText $OwnersAfter) -or (Get-PimRevauditListText $AlertsBefore) -ne (Get-PimRevauditListText $AlertsAfter))
     $was = & $group $AdminsBefore; $now = & $group $AdminsAfter
     $out = New-Object System.Collections.Generic.List[object]
-    foreach ($k in @($was.Keys)) {
-        $b = $was[$k].ToArray(); $a = $(if ($now.Contains($k)) { $now[$k].ToArray() } else { $null })
-        $e = @{ name = ($k -replace '^user:', ''); rows = $b; fields = $false; moved = $false; gone = ($null -eq $a); relevel = $false; added = $false; level = $null; unreadable = $false; oldTo = @(); newTo = @() }
+    # the lines by the first part of the name, so each account is compared with its own few lines
+    $byName = { param($list) $h = @{}; foreach ($r in @($list)) { $x = Get-PimAdminLineAccountName -Row $r; if ($x) { $x = $x.Split('@')[0]; if (-not $h.ContainsKey($x)) { $h[$x] = New-Object System.Collections.Generic.List[object] }; $h[$x].Add($r) } }; return $h }
+    $wasBy = & $byName (@($AdminsBefore) + @($Shared)); $nowBy = & $byName (@($AdminsAfter) + @($Shared))
+    # every line of the account: the ones under this address, and the others that mean the same account
+    $all = { param($mine, $by, $n) $x = (ConvertTo-PimAdminAccountName -Name $n).Split('@')[0]; $mine; if ($by.ContainsKey($x)) { Select-PimAdminSameAccountLines -Rows $by[$x].ToArray() -Name $n | Where-Object { $mine -notcontains $_ } } }
+    foreach ($k in @(@($was.Keys) + @($now.Keys | Where-Object { -not $was.Contains($_) }))) {
+        $n = $k -replace '^user:', ''; $new = $null
+        $b = @(if ($was.Contains($k)) { $was[$k].ToArray() }); $a = $(if ($now.Contains($k)) { $now[$k].ToArray() } else { $null })
+        if (@(@($b) + @($a) | Where-Object { Get-PimAdminLineAccountName -Row $_ }).Count) {
+            $b = @(& $all $b $wasBy $n); if ($null -ne $a) { $a = @(& $all $a $nowBy $n) }
+        }
+        if (-not $was.Contains($k)) {
+            $new = @{ name = $n; rows = $now[$k].ToArray(); fields = $false; moved = $false; gone = $false; relevel = $false; added = $true; level = $null; unreadable = $false; oldTo = @(); newTo = @() }
+            if (-not $b.Count) { $out.Add($new); continue }
+        }
+        $e = @{ name = $n; rows = $b; fields = $false; moved = $false; gone = ($null -eq $a); relevel = $false; added = $false; level = $null; unreadable = $false; oldTo = @(); newTo = @() }
         if (-not $e.gone) {
             $e.fields = (& $mailText $b) -cne (& $mailText $a)
             if ((& $lvlText $b) -cne (& $lvlText $a)) { $e.relevel = ((@(& $levels $b) -join ',') -ne (@(& $levels $a) -join ',')) }
@@ -1094,12 +1108,11 @@ function Compare-PimRevauditMailTargets {
                 $e.moved = ((@($e.oldTo) -join ';') -ne (@($e.newTo) -join ';'))
             }
         }
-        if (-not ($e.fields -or $e.moved -or $e.gone -or $e.relevel)) { continue }
+        if (-not ($e.fields -or $e.moved -or $e.gone -or $e.relevel)) { if ($new) { $out.Add($new) }; continue }
         $lv = @(& $levels $b); $e.unreadable = ($lv -contains '?')
         $known = @($lv | Where-Object { $_ -ne '?' } | ForEach-Object { [int]$_ } | Sort-Object); if ($known.Count) { $e.level = $known[0] }
         $out.Add($e)
     }
-    foreach ($k in @($now.Keys)) { if (-not $was.Contains($k)) { $out.Add(@{ name = ($k -replace '^user:', ''); rows = $now[$k].ToArray(); fields = $false; moved = $false; gone = $false; relevel = $false; added = $true; level = $null; unreadable = $false; oldTo = @(); newTo = @() }) } }
     return $out.ToArray()
 }
 
@@ -1200,7 +1213,10 @@ function Test-PimRevauditMailGate {
     }
     $central = @()
     try {
-        if ($byAdmins) { $central = @((Read-PimRows -BaseName 'Account-Definitions-Admins-Central' -NoScope).rows) }   # the caller may stand there themself
+        if ($byAdmins) {
+            $central = @((Read-PimRows -BaseName 'Account-Definitions-Admins-Central' -NoScope).rows)   # the caller may stand there themself
+            if ($central.Count) { $people = @(Compare-PimRevauditMailTargets -AdminsBefore $AdminsBefore -AdminsAfter $AdminsAfter -Shared $central -FieldsOnly) }
+        }
         if (-not $byAdmins) {
             $alB = @(Get-PimRevauditAlertReceivers); $alA = $(if ($byDepts) { $alB } else { @(@($AlertsAfter) + @(Get-PimRevauditAlertKnob) | Where-Object { "$_".Trim() }) })
             if (-not $byDepts) {
@@ -1213,7 +1229,7 @@ function Test-PimRevauditMailGate {
         } elseif (@($people | Where-Object { $_.fields }).Count) {
             $alB = @(Get-PimRevauditAlertReceivers)
             $ownB = Get-PimRevauditOwnerIndex -Rows @((Read-PimRows -BaseName 'PIM-Definitions-Departments' -NoScope).rows)
-            $people = @(Compare-PimRevauditMailTargets -AdminsBefore $AdminsBefore -AdminsAfter $AdminsAfter -OwnersBefore $ownB -OwnersAfter $ownB -AlertsBefore $alB -AlertsAfter $alB)
+            $people = @(Compare-PimRevauditMailTargets -AdminsBefore $AdminsBefore -AdminsAfter $AdminsAfter -OwnersBefore $ownB -OwnersAfter $ownB -AlertsBefore $alB -AlertsAfter $alB -Shared $central)
         }
     } catch {
         $o.unread = $true; $o.caller = Get-PimRevauditMailCaller -Admins $AdminsBefore -DelegatedContext $DelegatedContext
@@ -1322,11 +1338,16 @@ function Test-PimRevauditPassRequest {
     # May the caller have a new one-time pass made for -Upn? @{ allowed; known; status; code; reason }. An unknown account is
     # allowed here with known = $false: the route has its own answer for it, and gives the same one for 'out-of-scope'.
     param([Parameter(Mandatory)][string]$Upn, [Parameter(Mandatory)][hashtable]$Lists)
-    $rows = @(@($Lists.rows) | Where-Object { $null -ne $_ -and "$($_.UserPrincipalName)".Trim() -ieq "$Upn".Trim() })
-    if ($Lists.caller.isSuperAdmin) { return @{ allowed = $true; known = [bool]$rows.Count; status = 200; code = 'superadmin'; reason = '' } }
-    if (-not $Lists.ok) { return @{ allowed = $false; known = $false; status = 503; code = 'list-unreadable'; reason = 'The list of administrators could not be read just now. Nothing was changed. Try again in a few minutes, or ask a SuperAdmin.' } }
-    if (-not $rows.Count) { return @{ allowed = $true; known = $false; status = 200; code = 'unknown'; reason = '' } }
+    # ONE-LINE-PER-ACCOUNT-1: more than one line means the account = no pass, for nobody; who is not allowed to ask is told that first, and no more
+    $same = @(Select-PimAdminSameAccountLines -Rows @($Lists.rows) -Name $Upn)
+    $mine = @(@($Lists.rows) | Where-Object { $null -ne $_ -and "$($_.UserPrincipalName)".Trim() -ieq "$Upn".Trim() }); $rows = @($mine + @($same | Where-Object { $mine -notcontains $_ }))
+    $many = @{ allowed = $false; known = $true; status = 409; code = 'more-lines'; reason = (Get-PimAdminManyLinesPassText) }
+    if (-not $Lists.ok) { return @{ allowed = $false; known = $false; status = 503; code = 'list-unreadable'; reason = 'The list of administrators could not be read just now. Nothing was changed. Try again, or contact support.' } }
+    if ($Lists.caller.isSuperAdmin -and $same.Count -gt 1) { return $many }
+    if ($Lists.caller.isSuperAdmin) { return @{ allowed = $true; known = [bool]$mine.Count; status = 200; code = 'superadmin'; reason = '' } }
+    if (-not $mine.Count) { return @{ allowed = $true; known = $false; status = 200; code = 'unknown'; reason = '' } }
     $v = Test-PimRevauditMailAct -Caller $Lists.caller -Rows $rows -Act pass
+    if ($v.allowed -and $same.Count -gt 1) { return $many }
     if ($v.allowed) {
         $em = Test-PimRevauditIsEmergency -Upn $Upn
         if ($em -eq 'yes') { return @{ allowed = $false; known = $true; status = 403; code = 'emergency-account'; reason = "'$Upn' is an emergency account. Only a SuperAdmin can have a new one-time pass made for it." } }

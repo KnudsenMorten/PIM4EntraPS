@@ -201,6 +201,14 @@ function Invoke-PimManagerAppSubmit {
     if (-not $ch.ok) { Write-JsonResponse -Response $Response -Status 400 -Body @{ ok = $false; error = "$($ch.reason)" }; return 400 }
     if (-not @($ch.changes).Count) { Write-JsonResponse -Response $Response -Status 400 -Body @{ ok = $false; error = 'the rows are the rows already saved -- there is nothing to approve' }; return 400 }
     if (@($ch.changes).Count -gt 200) { Write-JsonResponse -Response $Response -Status 413 -Body @{ ok = $false; error = 'at most 200 changed rows per proposal' }; return 413 }
+    # TYPED-OWNER-1: a person approves only what can be saved; the save checks it again and ties the owner to the account
+    $ownNo = Get-PimManagerOwnerChangeRefusal -CheckOnly -Base $Base -Diff (Compare-PimRowSets -Before $cur -After @(@($rows) | ForEach-Object { ConvertTo-OrderedRow $_ } | Where-Object { $null -ne $_ }) -Base $Base)
+    if ($ownNo) { Write-JsonResponse -Response $Response -Status 409 -Body @{ ok = $false; gate = 'owner-unknown'; error = ($ownNo -replace '^Nothing was saved\.', 'Nothing was proposed.') }; return 409 }
+    if ($Base -eq 'Account-Definitions-Admins') {   # EMERGENCY-NEVER-ASKED-1: nobody is asked about a change that can never be saved
+        $emHolds = @((Get-PimAdminDisableHolds -Before $cur -After @(@($rows) | ForEach-Object { ConvertTo-OrderedRow $_ } | Where-Object { $null -ne $_ }) -Base $Base).holds)
+        $em = $(if ($emHolds.Count) { Get-PimManagerSaveEmergency -Holds $emHolds -Before $cur -Base $Base -BreakGlass @(Get-PimBreakGlassIdentifiers) })
+        if ($em) { Write-JsonResponse -Response $Response -Status $em.status -Body ([ordered]@{ ok = $false; gate = "$($em.gate)"; error = "$($em.error) Nothing was proposed." }); return $em.status }
+    }
     $lines = @(Get-PimManagerAppChangeLines -Changes @($ch.changes) -Base $Base)
     $detail = [ordered]@{ kind = 'app-commit'; base = $Base; changes = @($ch.changes); items = $lines; itemCount = $lines.Count; maker = $actor; tier = 2 }
     try {
@@ -274,18 +282,45 @@ function Test-PimManagerAppChangeApprover {
     return [pscustomobject]@{ allowed = $true; status = 200; reason = '' }
 }
 
+function Get-PimManagerAppNotSavedText {
+    # PURE. An approved proposal that was not saved: why, and what to press.
+    param([AllowNull()][object]$Commit)
+    $why = $(if ($Commit -and $Commit.PSObject.Properties['error']) { "$($Commit.error)".Trim() } else { '' })
+    if ($Commit -and $Commit.PSObject.Properties['waits'] -and $Commit.waits) { return "Approved. $why" }
+    if ($why.Contains((Get-PimManagerNewYesText)) -or ($Commit -and $Commit.PSObject.Properties['outcomeUnknown'] -and $Commit.outcomeUnknown)) { return $why }   # the yes is used, or may be: pressing again is no help
+    return "Approved, but not saved.$(if ($why) { " $why" }) Press Save it now at the proposal to try again."
+}
+
+function Get-PimManagerProposalYes {
+    # ONE-YES-ONE-CHANGE-1: takes the yes of a proposal BEFORE its action goes to the engine's queue. Of two people who press at the same moment
+    # one gets it. -> @{ taken (the request, for Set-PimApprovalRequestUnused); status; error }; an error = nothing was changed.
+    param([Parameter(Mandatory)][string]$Id)
+    try { $t = Set-PimApprovalRequestExecuted -Id $Id }
+    catch { return @{ taken = $null; status = 503; error = 'The yes could not be marked as used just now, so nothing was changed. Try again.' } }
+    if (-not $t.ok) { return @{ taken = $null; status = 409; error = "This yes cannot be used any more: it was used or taken back a moment ago. $(Get-PimManagerNewYesText)" } }
+    return @{ taken = $t.request; status = 200; error = '' }
+}
+
+function Get-PimManagerProposalYesAfterFault {
+    # The action did not reach the queue, or that is not known. -Nothing: it is certain that nothing was changed, so the yes is given back.
+    # Returns the sentence for the person.
+    param([Parameter(Mandatory)][object]$Taken, [bool]$Nothing)
+    if ($Nothing -and (Set-PimApprovalRequestUnused -Taken $Taken)) { return 'Nothing was changed.' }
+    return "$(if ($Nothing) { 'Nothing was changed' } else { 'It is not known whether the change was made' }), and the yes counts as used. $(Get-PimManagerNewYesText)"
+}
+
 function Invoke-PimManagerAppChangeExecute {
     <#
       Runs an APPROVED application proposal through the normal commit path (Invoke-PimManagerCsvPut) as the signed-in
       person, every guard included (-GuardApproval = that person's own SuperAdmin answer to a guard, as in the page). The stored
-      changes are applied to the CURRENT rows; a row changed since the proposal = stale (409), nothing saved. Executed once
-      (Set-PimApprovalRequestExecuted). -> @{ status; bodyText }.
+      changes are applied to the CURRENT rows; a row changed since the proposal = stale (409), nothing saved. Its yes is used once
+      (ONE-YES-ONE-CHANGE-1): in the transaction of the save, or before its action goes to the engine's queue. -> @{ status; bodyText }.
     #>
     param([Parameter(Mandatory)][string]$Id, [AllowNull()][object]$GuardApproval)
     $mk = { param($s, $o) [pscustomobject]@{ status = [int]$s; bodyText = (ConvertTo-Json -InputObject $o -Depth 8 -Compress) } }
     $req = @(@(Get-PimApprovalRequests) | Where-Object { "$($_.id)" -eq $Id }) | Select-Object -First 1
     if (-not $req -or -not (Test-PimManagerAppChangeRequest -Request $req)) { return (& $mk 404 @{ ok = $false; error = "no proposed change '$Id'" }) }
-    if ("$($req.status)" -ne 'Approved') { return (& $mk 409 @{ ok = $false; error = "the proposed change is $($req.status), not Approved -- nothing was saved" }) }
+    if ("$($req.status)" -ne 'Approved') { return (& $mk 409 @{ ok = $false; error = "the proposed change is $($req.status), not Approved -- nothing was saved.$(if ("$($req.status)" -eq 'Executed') { " $(Get-PimManagerNewYesText)" })" }) }
     if ((Get-Command Test-PimApprovalApprovedFor -ErrorAction SilentlyContinue) -and -not (Test-PimApprovalApprovedFor -Requests @($req) -Action 'authoring' -Target "$($req.target)")) {
         return (& $mk 409 @{ ok = $false; error = 'the approval is too old to be used -- the application proposes again; nothing was saved' })
     }
@@ -302,17 +337,16 @@ function Invoke-PimManagerAppChangeExecute {
             return (& $mk $rc.status @{ ok = $false; code = $rc.code; error = "$($rc.reason): nothing was changed" })
         }
         $qp = [pscustomobject][ordered]@{ type = 'support-request'; requestId = $rid; signinAppId = (Get-PimManagerSigninAppId); approvedBy = "$($me.identity)"; proposalId = $Id }
+        $yes = Get-PimManagerProposalYes -Id $Id
+        if ($yes.error) { return (& $mk $yes.status @{ ok = $false; error = $yes.error }) }
         # SUPPORT-APPROVED-VERIFIED-1: when it was approved -- the engine's 24 hours count from here, not from the end of the signed request
         try { Save-PimSupportChangeEvidence -ConnectionString "$script:PimSqlCs" -CommitId (Get-PimSupportApprovedCommitId -RequestId $rid) -Evidence (New-PimSupportChangeApprovalEvidence -RequestId $rid -ApproverObjectId "$($me.objectId)") }
-        catch { return (& $mk 500 @{ ok = $false; error = "the approval could not be recorded ($(("$($_.Exception.Message)" -split "`n")[0])): nothing was changed" }) }
+        catch { return (& $mk 500 @{ ok = $false; error = "The approval could not be recorded ($(("$($_.Exception.Message)" -split "`n")[0])). $(Get-PimManagerProposalYesAfterFault -Taken $yes.taken -Nothing $true)" }) }
         $qa = $null
         try { $qa = Add-PimManagerCommittedAction -Entity 'PIM-Action-SupportRequest' -Key "support-request|$rid" -Payload $qp -By "$($me.identity)" -Justification "support ticket $($req.ticket), approved proposal ${Id}: add $($p.principal) as $($p.role)" }
-        catch { return (& $mk 500 @{ ok = $false; error = "the engine action could not be queued ($((("$($_.Exception.Message)") -split "`n")[0])): nothing was changed" }) }
-        $exNote = ''
-        try { [void](Set-PimApprovalRequestExecuted -Id $Id) } catch { $exNote = "the proposal could not be marked executed ($((("$($_.Exception.Message)") -split "`n")[0])): it still reads Approved" }
-        try { Write-PimManagerAuditEvent -Action 'api.app.change.executed' -Target 'ManagerAccess' -Result $(if ($exNote) { 'partial' } else { 'ok' }) -After ([ordered]@{ id = $Id; maker = "$($req.requestor)"; approver = "$($me.identity)"; ticket = "$($req.ticket)"; requestId = $rid; principal = "$($p.principal)"; role = "$($p.role)"; queueId = "$($qa.id)"; markExecuted = $(if ($exNote) { $exNote } else { 'ok' }) }) } catch { }
+        catch { return (& $mk 500 @{ ok = $false; error = "The engine action could not be queued ($((("$($_.Exception.Message)") -split "`n")[0])). $(Get-PimManagerProposalYesAfterFault -Taken $yes.taken -Nothing ([bool]$_.Exception.Data['PimNothingQueued']))" }) }
+        try { Write-PimManagerAuditEvent -Action 'api.app.change.executed' -Target 'ManagerAccess' -Result 'ok' -After ([ordered]@{ id = $Id; maker = "$($req.requestor)"; approver = "$($me.identity)"; ticket = "$($req.ticket)"; requestId = $rid; principal = "$($p.principal)"; role = "$($p.role)"; queueId = "$($qa.id)" }) } catch { }
         $resA = @{ ok = $true; queued = $true; queueId = "$($qa.id)"; note = 'approved: the engine adds the person at its next run, within about 5 minutes, after it has checked the support session again' }
-        if ($exNote) { $resA['warning'] = $exNote }
         return (& $mk 202 $resA)
     }
     # SUPPORT-APPROVED-VERIFIED-1: every other change support asked for names the signed request it came from; the engine verifies that one
@@ -324,20 +358,17 @@ function Invoke-PimManagerAppChangeExecute {
     }
     if ("$($req.detail.kind)" -in @('support-defender-role', (Get-PimManagerPersonOnlyDefenderKind))) {
         if (-not $supRid) { return (& $mk 409 @{ ok = $false; gate = 'support-request'; error = 'This change names no signed request from Invardia. Nothing was changed. Ask Invardia support to send it again.' }) }
+        $yes = Get-PimManagerProposalYes -Id $Id
+        if ($yes.error) { return (& $mk $yes.status @{ ok = $false; error = $yes.error }) }
         try {
             Save-PimSupportChangeEvidence -ConnectionString "$script:PimSqlCs" -CommitId (Get-PimSupportApprovedCommitId -RequestId $supRid) -Evidence (New-PimSupportChangeApprovalEvidence -RequestId $supRid -ApproverObjectId "$($me.objectId)")
             $req.detail.payload | Add-Member -NotePropertyName requestId -NotePropertyValue $supRid -Force
-        } catch { return (& $mk 500 @{ ok = $false; error = "the approval could not be recorded ($((("$($_.Exception.Message)") -split "`n")[0])): nothing was changed" }) }
+        } catch { return (& $mk 500 @{ ok = $false; error = "The approval could not be recorded ($((("$($_.Exception.Message)") -split "`n")[0])). $(Get-PimManagerProposalYesAfterFault -Taken $yes.taken -Nothing $true)" }) }
         # an approved Support proposal to create a Defender XDR role: the ENGINE action is queued now (its own identity)
         $qd = Add-PimManagerDefenderRoleCreateAction -Payload $req.detail.payload
-        if (-not $qd.ok) { return (& $mk 500 @{ ok = $false; error = "the engine action could not be queued: $($qd.reason)" }) }
-        # 3.1.31 (code audit SWALLOWED-MUTATION): a proposal that could not be marked executed is SAID (response + audit), never
-        # silent -- it still reads Approved; a second execute queues one more create, which the engine finds done (idempotent)
-        $exNote = ''
-        try { [void](Set-PimApprovalRequestExecuted -Id $Id) } catch { $exNote = "the proposal could not be marked executed ($((("$($_.Exception.Message)") -split "`n")[0])) -- it still reads Approved" }
-        try { Write-PimManagerAuditEvent -Action 'api.app.change.executed' -Target 'DefenderXdrRoles' -Result $(if ($exNote) { 'partial' } else { 'ok' }) -After ([ordered]@{ id = $Id; maker = "$($req.requestor)"; approver = "$($me.identity)"; ticket = "$($req.ticket)"; queueId = "$($qd.id)"; markExecuted = $(if ($exNote) { $exNote } else { 'ok' }) }) } catch { }
+        if (-not $qd.ok) { return (& $mk 500 @{ ok = $false; error = "The engine action could not be queued ($($qd.reason)). $(Get-PimManagerProposalYesAfterFault -Taken $yes.taken -Nothing ([bool]$qd.nothing))" }) }
+        try { Write-PimManagerAuditEvent -Action 'api.app.change.executed' -Target 'DefenderXdrRoles' -Result 'ok' -After ([ordered]@{ id = $Id; maker = "$($req.requestor)"; approver = "$($me.identity)"; ticket = "$($req.ticket)"; queueId = "$($qd.id)" }) } catch { }
         $res202 = @{ ok = $true; queued = $true; queueId = "$($qd.id)"; note = 'approved: the engine creates the role now' }
-        if ($exNote) { $res202['warning'] = $exNote }
         return (& $mk 202 $res202)
     }
     $base = "$($req.detail.base)"
@@ -352,15 +383,11 @@ function Invoke-PimManagerAppChangeExecute {
     if ($null -ne $GuardApproval) { $body | Add-Member -NotePropertyName guardApproval -NotePropertyValue $GuardApproval }
     $cap = New-PimManagerResponseCapture
     $st = 500
-    $script:CurrentApprovedSupportRequest = $supRid; $script:CurrentApprovedSupportBy = "$($me.objectId)"
+    $script:CurrentApprovedSupportRequest = $supRid; $script:CurrentApprovedSupportBy = "$($me.objectId)"; $script:CurrentAppProposalId = $Id
     try { $st = Invoke-PimManagerCsvPut -base $base -spec $spec -resp $cap -PutBody $body } catch { Write-JsonResponse -Response $cap -Status 500 -Body @{ ok = $false; error = "$($_.Exception.Message)" }; $st = 500 }
-    finally { $script:CurrentApprovedSupportRequest = ''; $script:CurrentApprovedSupportBy = '' }
+    finally { $script:CurrentApprovedSupportRequest = ''; $script:CurrentApprovedSupportBy = ''; $script:CurrentAppProposalId = '' }
     $txt = [System.Text.Encoding]::UTF8.GetString($cap.OutputStream.ToArray())
-    # 3.1.31 (code audit SWALLOWED-MUTATION): a failed "mark executed" is recorded in the audit, never silent (the rows ARE
-    # saved; the proposal still reads Approved, and a second apply is refused as stale by Merge-PimManagerAppRowChanges)
-    $exNote = ''
-    if ([int]$st -ge 200 -and [int]$st -lt 300 -and [int]$st -ne 202) { try { [void](Set-PimApprovalRequestExecuted -Id $Id) } catch { $exNote = "the proposal could not be marked executed ($((("$($_.Exception.Message)") -split "`n")[0])) -- it still reads Approved" } }
-    try { Write-PimManagerAuditEvent -Action 'api.app.change.executed' -Target $base -Result $(if ([int]$st -eq 200 -and $exNote) { 'partial' } elseif ([int]$st -eq 200) { 'ok' } elseif ([int]$st -in @(202, 409)) { 'held' } else { 'denied' }) -After ([ordered]@{ id = $Id; maker = "$($req.requestor)"; makerApp = $req.detail.maker; approver = "$($me.identity)"; status = [int]$st; markExecuted = $(if ($exNote) { $exNote } else { 'ok' }) }) } catch { }
+    try { Write-PimManagerAuditEvent -Action 'api.app.change.executed' -Target $base -Result $(if ([int]$st -eq 200) { 'ok' } elseif ([int]$st -in @(202, 409)) { 'held' } else { 'denied' }) -After ([ordered]@{ id = $Id; maker = "$($req.requestor)"; makerApp = $req.detail.maker; approver = "$($me.identity)"; status = [int]$st }) } catch { }
     return [pscustomobject]@{ status = [int]$st; bodyText = $txt }
 }
 
@@ -696,8 +723,8 @@ function Add-PimManagerDefenderRoleCreateAction {
     try {
         $by = "$(try { Get-PimManagerActorName } catch { '' })"; if (-not $by.Trim()) { $by = 'Invardia support' }
         $qa = Add-PimManagerCommittedAction -Entity 'PIM-Action-DefenderRoleCreate' -Key ("defender-role-create|{0}" -f "$($Payload.name)".ToLowerInvariant()) -Payload ([pscustomobject]$Payload) -By $by -Justification ("support ticket {0}: create the Defender XDR role '{1}' PIM's definition lists" -f "$($Payload.ticket)", "$($Payload.name)")
-        return [pscustomobject]@{ ok = $true; id = "$($qa.id)"; reason = '' }
-    } catch { return [pscustomobject]@{ ok = $false; id = ''; reason = "$(("$($_.Exception.Message)" -split "`n")[0])" } }
+        return [pscustomobject]@{ ok = $true; id = "$($qa.id)"; reason = ''; nothing = $false }
+    } catch { return [pscustomobject]@{ ok = $false; id = ''; reason = "$(("$($_.Exception.Message)" -split "`n")[0])"; nothing = [bool]$_.Exception.Data['PimNothingQueued'] } }   # nothing: certainly not queued
 }
 
 function Test-PimSupportChangeSignedRequest {
@@ -968,7 +995,7 @@ function Get-PimManagerAppProposalView {
     if ("$($d.kind)" -in @('app-commit', (Get-PimManagerPersonOnlyChangeKind)) -and $status -in @('Pending', 'Approved')) { $chg = @($d.changes | Where-Object { $_ }); $items = @(Get-PimManagerAppChangeLines -Changes $chg -Base "$($d.base)"); $count = $chg.Count }
     return [ordered]@{ id = "$($Request.id)"; status = $status; maker = "$($Request.requestor)"; makerName = "$(if ($d.maker) { $d.maker.name })"; kind = "$($d.kind)"
         base = "$($d.base)"; items = $items; itemCount = $count; justification = "$($Request.justification)"; ticket = "$($Request.ticket)"
-        requestedUtc = "$($Request.requestedUtc)"; approver = "$($Request.approver)"; decidedUtc = "$($Request.decidedUtc)"; support = [bool]$d.support; personOnly = [bool]$d.personOnly; mailNote = '' }
+        requestedUtc = "$($Request.requestedUtc)"; approver = "$($Request.approver)"; decidedUtc = "$($Request.decidedUtc)"; support = [bool]$d.support; personOnly = [bool]$d.personOnly; mailNote = ''; waitNote = '' }
 }
 
 function Invoke-PimManagerAppProposalsRoute {
@@ -986,6 +1013,9 @@ function Invoke-PimManagerAppProposalsRoute {
     if ($Mode -eq 'list') {
         if (-not (Test-PimManagerRoleAtLeast -Minimum 'Reader')) { Write-JsonResponse -Response $Response -Status 403 -Body @{ error = 'A PIM Manager role is required.' }; return 403 }
         $rows = @(@(Get-PimApprovalRequests) | ForEach-Object { Get-PimManagerAppProposalView -Request $_ } | Where-Object { $_ })
+        # an approved one whose save waits for a second person says so, and what to press then
+        $sw = @(if (@($rows | Where-Object { $_.status -eq 'Approved' }).Count) { Get-PimManagerSaveWaitView })
+        foreach ($a in $rows) { if ($a.status -eq 'Approved') { $a.waitNote = "$(@($sw | Where-Object { $_.proposal -and $_.proposal -ceq $a.id })[0].text)" } }
         # a support request nobody could be mailed about: said where it is shown
         $wait = @($rows | Where-Object { $_.support -and $_.status -eq 'Pending' })
         if ($wait.Count) { $pm = Get-PimManagerSupportProposalMail; $ms = $null; try { $ms = Get-PimPendingReminderStoreText -Name 'SupportProposalMailState' } catch { $ms = $null }
@@ -1027,6 +1057,6 @@ function Invoke-PimManagerAppProposalsRoute {
     $out = $null; try { $out = $ex2.bodyText | ConvertFrom-Json } catch { $out = $null }
     $okx = ([int]$ex2.status -ge 200 -and [int]$ex2.status -lt 300)
     Write-JsonResponse -Response $Response -Status $(if ($okx) { 200 } else { [int]$ex2.status }) -Body ([ordered]@{ ok = $okx; id = $id; status = $(if ($okx) { 'Executed' } else { 'Approved' }); commit = $out
-        reason = $(if ($okx) { 'approved and carried out' } else { 'approved, but it was not carried out (see commit) -- answer the guard or retry' }) })
+        reason = $(if ($okx) { 'approved and carried out' } else { Get-PimManagerAppNotSavedText -Commit $out }); error = $(if ($okx) { '' } else { Get-PimManagerAppNotSavedText -Commit $out }) })
     return $(if ($okx) { 200 } else { [int]$ex2.status })
 }

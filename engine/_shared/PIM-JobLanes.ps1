@@ -313,7 +313,8 @@ function Get-PimSchedulerLocksRaw {
                 catch {
                     # LOCKS-NOT-UNDERSTOOD-1: not understood is not free. It heals by itself: a lock that is not renewed lasts minutes, so a list
                     # nobody has written for an hour says nothing about today, and a new one is started.
-                    $old = Invoke-PimSqlScalar -ConnectionString $cs -Sql 'SELECT DATEDIFF(minute, UpdatedUtc, SYSUTCDATETIME()) FROM pim.Settings WHERE Name = @n' -Parameters @{ n = $name }
+                    $from = if (Get-Command Get-PimSqlSettingSource -ErrorAction SilentlyContinue) { Get-PimSqlSettingSource -ConnectionString $cs -Name $name } else { 'pim.Settings' }
+                    $old = Invoke-PimSqlScalar -ConnectionString $cs -Sql "SELECT DATEDIFF(minute, UpdatedUtc, SYSUTCDATETIME()) FROM $from WHERE Name = @n" -Parameters @{ n = $name }
                     if ($null -eq $old -or $old -is [DBNull] -or [int]$old -lt 60) { throw "$($_.Exception.Message); a new list is started when it is an hour old" }
                     Write-Warning '[lanes] the list of job locks could not be understood and is more than an hour old -- a new list is started.'
                     $map = [ordered]@{}
@@ -1092,7 +1093,7 @@ function Invoke-PimNoProgressCheck {
       ('noProgressReportedUtc' / 'overUsualReportedUtc'), so the next ticks stay quiet until the run moves again (a new
       stall is a new report) or ends (its locks go, the report goes with them). NOTHING is stopped, cancelled, restarted,
       failed, released or retried here (PIM 100.166 (c)). Never throws. Returns the runs it reported.
-      -Alert: test seam, param($run) -- default Invoke-PimJobRunAlert. -Runs: test seam for the run history (default
+      -Alert: test seam, param($run) -- default Invoke-PimJobRunAlert. -Runs: the run history when the tick has read it already ($null =
       Get-PimJobRunHistory; unreadable = no history = only the no-progress trigger). -GetSetting / -SetSetting: test seams
       for the stall run report's store (default pim.Settings through Get-PimSetting / Set-PimSetting).
     #>
@@ -1547,8 +1548,8 @@ function Get-PimForceCancelledVerdict {
 # The updater (which already reads the job environment's Log Analytics workspace, update-job-entry.ps1) reads the PLATFORM'S OWN
 # record -- the Container Apps system log -- for the executions of the last hours and keeps the ones Azure stopped in ONE
 # pim.Settings value (PlatformStoppedRuns, 24 h, like ForceCancelledRuns). The scheduler then closes -- or re-labels, when it
-# closed it first -- such a run as interrupted with cause 'platform' and a plain notice; the job is due again at once, ONCE
-# (point 4); the uplink sends it as a warning of class PLATFORM-EVENT. No record = no platform cause: the run keeps its own
+# closed it first -- such a run as interrupted with cause 'platform' and a plain notice; the job is due again at once, ONCE, and after a
+# second stop in a row it waits for its normal turn (point 4); the uplink sends it as a warning of class PLATFORM-EVENT. No record = no platform cause: the run keeps its own
 # verdict ('unknown' says "no cause was recorded"). Never a guess (point 1).
 function Get-PimPlatformEventSettingName { <# PURE. LITERAL. #> return 'PlatformStoppedRuns' }
 
@@ -1642,22 +1643,116 @@ function Get-PimPlatformEventNotice {
 
 function Get-PimPlatformEventVerdict {
     <# PURE. A 'running' (or just closed) record whose execution Azure stopped -> @{ status = interrupted; cause = platform;
-       detail; platformKind }, else $null. -Events = Get-PimPlatformEvents. #>
-    param([Parameter(Mandatory)][object]$Run, [string]$Execution = '', [hashtable]$Events = @{}, [string]$JobTitle = '')
+       detail; platformKind }, else $null. -Events = Get-PimPlatformEvents. The words say what happens next and when (Get-PimPlatformNextStart):
+       -Stops: how often in a row (Get-PimPlatformStopsInRow); -FinishedUtc: when the run was closed; -SlotUtc: the stored next turn of the job;
+       -StartedAgainUtc: the job already began again after it. The third stop in a row of the daily full run has the status failed, so it is
+       reported as a failed run. #>
+    param([Parameter(Mandatory)][object]$Run, [string]$Execution = '', [hashtable]$Events = @{}, [string]$JobTitle = '', [int]$Stops = 1,
+          [datetime]$FinishedUtc = [datetime]::UtcNow, [AllowNull()][object]$SlotUtc = $null, [AllowNull()][object]$StartedAgainUtc = $null)
     $exec = if ("$Execution".Trim()) { "$Execution".Trim() } elseif ($Run.PSObject.Properties['execution']) { "$($Run.execution)".Trim() } else { '' }
     if (-not $exec -or -not $Events -or -not $Events.ContainsKey($exec.ToLowerInvariant())) { return $null }
     $ev = $Events[$exec.ToLowerInvariant()]
     $title = if ("$JobTitle".Trim()) { "$JobTitle".Trim() } elseif ($Run.PSObject.Properties['name'] -and "$($Run.name)".Trim()) { "the job '$("$($Run.name)".Trim())'" } else { 'this job' }
-    return [pscustomobject]@{ status = 'interrupted'; cause = 'platform'; platformKind = "$($ev.kind)"
-        detail = (Get-PimPlatformEventNotice -Kind "$($ev.kind)" -AtUtc $ev.atUtc -JobTitle $title -PicksUp 'within a few minutes: it is started again once at once, then on its normal turn') }
+    $iv = 0; if ($Run.PSObject.Properties['intervalMinutes']) { try { $iv = [int]$Run.intervalMinutes } catch { $iv = 0 } }
+    $full = Test-PimDailyFullRun -Job $Run
+    $asked = ($Run.PSObject.Properties['trigger'] -and [bool]$Run.trigger)   # a "Run now" or a change: it stays in the queue until it is done
+    $at = $FinishedUtc
+    $when = if ($iv -gt 0 -and $iv -le 15) { 'on its next turn, within a few minutes' }
+            elseif ($asked) { 'within a few minutes. It waits in the queue, so it is started again until it is done' }
+            elseif ($Stops -le 1) { 'within a few minutes. If Azure stops it then as well, ' + $(if ($full) { 'it is started once more after an hour' } else { 'it waits for its next normal turn' }) }
+            else {
+                $st = Get-PimUtcStamp $Run.startedUtc; if ($null -eq $st) { $st = $FinishedUtc }
+                $at = Get-PimPlatformNextStart -Full:$full -Stops $Stops -IntervalMinutes $iv -StartedUtc $st -FinishedUtc $FinishedUtc -SlotUtc $SlotUtc
+                if ($full -and $Stops -eq 2) { 'once more after an hour. If Azure stops it then as well, it waits for its next normal turn' }
+                elseif ($full) { "on its next normal turn. Azure stopped it $Stops times in a row, so it is not started before that, and this run counts as failed" }
+                else { 'on its next normal turn. It was already started again once, so it is not started before that' }
+            }
+    $say = { param($t) ([datetime]$t).ToUniversalTime().ToString('d MMMM HH:mm', [System.Globalization.CultureInfo]::InvariantCulture) + ' UTC' }
+    # the reason came only after the job had begun again: what follows is said at that later run
+    $when = if ($null -ne $StartedAgainUtc) { "within a few minutes. It was started again on $(& $say $StartedAgainUtc)" } else { "$when. Next start: about $(& $say $at)" }
+    return [pscustomobject]@{ status = $(if ($full -and -not $asked -and $Stops -ge 3) { 'failed' } else { 'interrupted' }); cause = 'platform'; platformKind = "$($ev.kind)"
+        detail = (Get-PimPlatformEventNotice -Kind "$($ev.kind)" -AtUtc $ev.atUtc -JobTitle $title -PicksUp $when) }
+}
+
+function Test-PimPlatformStopIsSecond {
+    <# PURE. PLATFORM-EVENT-NOTICE-1 point 4: was -Run, which Azure stopped, itself the start after an earlier stop by Azure? Yes when it is marked
+       platformRetry, or when the run before it was stopped by Azure and it began before the normal turn after that one: Azure's record comes
+       minutes later, so the start after a stop often has no mark yet. Runs that ended without a known reason in between are passed over. #>
+    param([Parameter(Mandatory)][object]$Run, [object[]]$Runs = @(), [int]$IntervalMinutes = 0)
+    if ($Run.PSObject.Properties['platformRetry'] -and [bool]$Run.platformRetry) { return $true }
+    $iv = $IntervalMinutes; if ($iv -le 0 -and $Run.PSObject.Properties['intervalMinutes']) { try { $iv = [int]$Run.intervalMinutes } catch { $iv = 0 } }
+    $start = if ($Run.PSObject.Properties['startedUtc']) { Get-PimUtcStamp $Run.startedUtc } else { $null }
+    if ($iv -le 15 -or $null -eq $start) { return $false }
+    $before = @(Get-PimFinishedRunsOfJob -Name "$($Run.name)" -Instance "$($Run.PSObject.Properties['instance'].Value)" -Runs $Runs | Where-Object { $_.at -le $start -and $_.cause -notin @('stopped', 'crashed', 'unknown') })
+    if (-not $before.Count -or $before[0].cause -ne 'platform') { return $false }
+    return ($start -lt $before[0].at.AddMinutes($iv).AddSeconds(-60))   # a job may start 60 seconds before its slot (Test-PimJobDue)
+}
+
+function Test-PimDailyFullRun {
+    <# PURE. The daily full run (it does the removals): the one job with a third start after an hour (Invardia, 30 December 2026). #>
+    param([AllowNull()][object]$Job)
+    return ("$($Job.name)" -eq 'full-reconcile')
+}
+
+function Get-PimPlatformStopsInRow {
+    <# PURE. How often in a row Azure stopped the job, up to and with -Run (1 = the first time). A start at the normal turn begins again at 1. #>
+    param([Parameter(Mandatory)][object]$Run, [object[]]$Runs = @(), [int]$IntervalMinutes = 0)
+    $n = 1; $cur = $Run
+    while ($n -lt 10 -and (Test-PimPlatformStopIsSecond -Run $cur -Runs $Runs -IntervalMinutes $IntervalMinutes)) {
+        $n++; $start = Get-PimUtcStamp $cur.startedUtc
+        $before = @(Get-PimFinishedRunsOfJob -Name "$($Run.name)" -Instance "$($Run.PSObject.Properties['instance'].Value)" -Runs $Runs | Where-Object { $_.run -ne $cur -and $_.at -le $start -and $_.cause -notin @('stopped', 'crashed', 'unknown') })
+        if (-not $before.Count -or $before[0].cause -ne 'platform') { break }
+        $cur = $before[0].run
+    }
+    return $n
+}
+
+function Get-PimPlatformNextStart {
+    <# PURE. When a job that Azure stopped twice or more in a row starts next: its normal turn. That is the end of the stopped run + the interval
+       (SCHED-1), or its stored slot (-SlotUtc) when that came after the stopped run began. The daily full run (-Full) starts once more an hour
+       after its second stop; that hour, when it is still stored at the third stop, is no normal turn. #>
+    param([switch]$Full, [int]$Stops, [int]$IntervalMinutes, [datetime]$StartedUtc, [datetime]$FinishedUtc, [AllowNull()][object]$SlotUtc = $null)
+    $hour = $FinishedUtc.AddMinutes(60); $turn = $FinishedUtc.AddMinutes($IntervalMinutes)
+    $slot = if ($null -ne $SlotUtc) { Get-PimUtcStamp $SlotUtc } else { $null }
+    if ($Full -and $Stops -ge 3 -and $null -ne $slot -and [Math]::Abs(($slot - $hour).TotalMinutes) -le 2) { $slot = $null }
+    if ($null -ne $slot -and $slot -gt $StartedUtc.AddSeconds(60)) { $turn = $slot }
+    if ($Full -and $Stops -eq 2 -and $hour -lt $turn) { return $hour }
+    return $turn
+}
+
+function Get-PimFinishedRunsOfJob {
+    <# PURE. The finished runs of one job on one scheduler, the newest first: @{ run; at; cause }. #>
+    param([string]$Name, [string]$Instance = '', [object[]]$Runs = @())
+    $l = @(foreach ($r in @($Runs)) {
+        if (-not $r -or "$($r.name)" -ne $Name -or "$($r.status)" -eq 'running' -or "$($r.PSObject.Properties['instance'].Value)".Trim() -ne "$Instance".Trim()) { continue }
+        $at = if ($r.PSObject.Properties['finishedUtc']) { Get-PimUtcStamp $r.finishedUtc } else { $null }
+        if ($null -ne $at) { [pscustomobject]@{ run = $r; at = $at; cause = "$($r.PSObject.Properties['interruptedCause'].Value)".Trim() } }
+    })
+    return @($l | Sort-Object at -Descending)
+}
+
+function Get-PimPlatformStopToWaitFor {
+    <# PURE. Azure stopped this job twice or more in a row and nothing went well since -> @{ startedUtc; finishedUtc; stops } of its newest run: when
+       the job starts next is counted from there (Get-PimPlatformNextStart). Otherwise $null. #>
+    param([Parameter(Mandatory)][string]$Name, [object[]]$Runs = @(), [Parameter(Mandatory)][int]$IntervalMinutes, [string]$Instance = '')
+    $fin = @(Get-PimFinishedRunsOfJob -Name $Name -Instance $Instance -Runs $Runs)
+    $known = @($fin | Where-Object { $_.cause -notin @('stopped', 'crashed', 'unknown') })
+    if (-not $known.Count -or $known[0].cause -ne 'platform') { return $null }
+    if (-not (Test-PimPlatformStopIsSecond -Run $known[0].run -Runs $Runs -IntervalMinutes $IntervalMinutes)) { return $null }
+    $start = Get-PimUtcStamp $fin[0].run.startedUtc
+    if ($null -eq $start) { return $null }
+    # a later run that began at the normal turn and broke for another reason is no matter of Azure
+    if ($fin[0].run -ne $known[0].run -and $start -ge $known[0].at.AddMinutes($IntervalMinutes).AddSeconds(-60)) { return $null }
+    return @{ startedUtc = $start; finishedUtc = $fin[0].at; stops = (Get-PimPlatformStopsInRow -Run $known[0].run -Runs $Runs -IntervalMinutes $IntervalMinutes) }
 }
 
 function Update-PimRunsForPlatformEvents {
     <# PURE. The run-history records + -Events -> @{ runs; changed }: a record ALREADY closed as interrupted / failed by a cause that
        does not explain it (stopped, crashed, unknown) whose execution Azure stopped gets cause 'platform' and the plain notice.
-       A run closed for a cause PIM knows (update, force-cancelled, manager, time-limit, unrecorded) keeps it. Last 24 h only. #>
-    param([object[]]$Runs = @(), [hashtable]$Events = @{}, [datetime]$NowUtc = [datetime]::UtcNow)
-    $changed = 0; $cut = $NowUtc.ToUniversalTime().AddHours(-24)
+       A run closed for a cause PIM knows (update, force-cancelled, manager, time-limit, unrecorded) keeps it. Last 24 h only.
+       -SlotOf: param($name) -> the stored next turn of a job, for the words. #>
+    param([object[]]$Runs = @(), [hashtable]$Events = @{}, [datetime]$NowUtc = [datetime]::UtcNow, [AllowNull()][scriptblock]$SlotOf = $null)
+    $changed = 0; $cut = $NowUtc.ToUniversalTime().AddHours(-24); $hit = @()
     $out = @(foreach ($r in @($Runs)) {
         if ($r -and $Events -and $Events.Count -and "$($r.status)" -in @('interrupted', 'failed')) {
             $ic = if ($r.PSObject.Properties['interruptedCause']) { "$($r.interruptedCause)".Trim() } else { '' }
@@ -1669,12 +1764,23 @@ function Update-PimRunsForPlatformEvents {
                     $r | Add-Member -NotePropertyName detail -NotePropertyValue "$($v.detail)" -Force
                     $r | Add-Member -NotePropertyName interruptedCause -NotePropertyValue 'platform' -Force
                     $r | Add-Member -NotePropertyName platformKind -NotePropertyValue "$($v.platformKind)" -Force
-                    $changed++
+                    $changed++; $hit += $r
                 }
             }
         }
         $r
     })
+    # how many stops in a row it was, and whether the job began again meanwhile, is known only when all have their cause
+    foreach ($r in $hit) {
+        $end = Get-PimUtcStamp $r.finishedUtc
+        $later = @($out | Where-Object { $_ -and "$($_.name)" -eq "$($r.name)" -and "$($_.runId)" -ne "$($r.runId)" -and "$($_.PSObject.Properties['instance'].Value)" -eq "$($r.PSObject.Properties['instance'].Value)" } |
+                   ForEach-Object { Get-PimUtcStamp $_.startedUtc } | Where-Object { $null -ne $_ -and $_ -ge $end } | Sort-Object)
+        $slot = $null; if ($SlotOf) { $slot = & $SlotOf "$($r.name)" }
+        # nothing began since: a first stop is started again now
+        $n = Get-PimPlatformStopsInRow -Run $r -Runs $out
+        $v = Get-PimPlatformEventVerdict -Run $r -Events $Events -Stops $n -FinishedUtc $(if ($n -eq 1) { $NowUtc } else { $end }) -SlotUtc $slot -StartedAgainUtc $(if ($later.Count) { $later[0] } else { $null })
+        $r.detail = "$($v.detail)"; $r.status = "$($v.status)"
+    }
     return @{ runs = $out; changed = $changed }
 }
 
@@ -1700,7 +1806,7 @@ function Get-PimPlatformStopNotice {
 
 function Test-PimPlatformRetryDue {
     <# PURE. Point 4: the job's newest finished run was stopped by the platform and is not itself the retry -> due at once (one
-       retry). The retry run carries platformRetry = $true, so a second platform stop waits for the normal turn. #>
+       retry). The retry run carries platformRetry = $true, so a second platform stop waits (Set-PimPlatformStopWait). #>
     param([AllowNull()][object]$LastRun)
     if ($null -eq $LastRun) { return $false }
     $ic = if ($LastRun.PSObject.Properties['interruptedCause']) { "$($LastRun.interruptedCause)".Trim() } else { '' }

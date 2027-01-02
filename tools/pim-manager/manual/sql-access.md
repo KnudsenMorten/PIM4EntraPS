@@ -26,7 +26,8 @@ only the rights its own job needs.
 | Installation documentation job | pim_asbuilt | Read one view (the installation's configuration, without people or secrets) |
 | Publish job (managing tenant) | pim_publish | Read named objects; write its own last-run row |
 | Downlink job (managed tenant) | pim_downlink | Read and write the settings it applies |
-| Hybrid worker | pim_hybrid | Read settings and definitions; write its own results and its audit records |
+| Hybrid worker | pim_hybrid | Read settings and definitions; write its own results and its audit records, through procedures with a fixed list of names |
+| Hybrid worker, the smaller role | pim_worker | Read the definitions, and the settings on a fixed list through one view; write only through those procedures. No installation is moved to it by this version |
 | Image pull identity | none | No database access |
 | SQL admin group | server administrator | After the install it holds the identity of the database job and no person. PIM Manager never makes the Support app a member of the database admin group, also not during an install that you let the Support app run |
 

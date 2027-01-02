@@ -28,8 +28,8 @@ Set-StrictMode -Off
 function Get-PimSqlVaChecks { <# PURE. LITERAL. #> return @('VA1258', 'VA2108', 'VA2129') }
 function Get-PimSqlVaHighImpactRoles { <# PURE. LITERAL. The fixed database roles VA2108 reports. #> return @('db_owner', 'db_securityadmin', 'db_accessadmin', 'db_backupoperator', 'db_ddladmin') }
 function Get-PimSqlVaArmApiVersion { <# PURE. LITERAL. #> return '2025-01-01' }
-function Get-PimSqlVaLiveCall { <# PURE. LITERAL. The one read. #> return 'EXEC [pim].[usp_AccessFacts] @VaSets = 1;' }
-function Get-PimSqlVaAccessSignerPrefix { <# PURE. LITERAL. The signer of pim.usp_ApplyAccess (PIM-SqlAccess.ps1). #> return 'pim_access_signer' }
+function Get-PimSqlVaLiveCall { <# PURE. LITERAL. The one read. #> return "DECLARE @pimFacts NVARCHAR(100) = CASE WHEN OBJECT_ID(N'pimaccess.usp_AccessFacts') IS NOT NULL THEN N'[pimaccess].[usp_AccessFacts]' ELSE N'[pim].[usp_AccessFacts]' END; EXEC @pimFacts @VaSets = 1;" }
+function Get-PimSqlVaAccessSignerPrefix { <# PURE. LITERAL. The signer of pim.usp_ApplyAccess before it got its own schema (PIM-SqlAccess.ps1). #> return 'pim_access_signer' }
 # The support module's names, copied: the updater never loads that module (its SQL holds security statements); the test proves them equal.
 function Get-PimSqlVaSupportSchemaName { <# PURE. LITERAL. #> return 'pimsupport' }
 function Get-PimSqlVaSupportSignerPrefix { <# PURE. LITERAL. #> return 'pimsupport_signer' }
@@ -81,7 +81,9 @@ function Get-PimSqlVaExpectedSet {
     $roles['db_owner'].dbo = $true; $roles['db_owner'].certPrefix = (Get-PimSqlVaSupportSignerPrefix)
     $own = if ($UpdaterDbOwner) { @((Get-PimSqlComponentAccess -Component 'updater').roles) } else { @(Get-PimSqlUpdaterLeastRoles) }
     foreach ($r in $own) { if ($roles.ContainsKey("$r")) { $roles["$r"].sids = @(ConvertTo-PimSqlVaSidKey -Sid $UpdaterSid) } }
-    $mods = @{ 'pim.usp_applyaccess' = (Get-PimSqlVaAccessSignerPrefix); 'pim.usp_accessfacts' = (Get-PimSqlAccessFactsSignerPrefix) }
+    # OWN-PLACE-1: the two access procedures, by their place in the schema pim (the first two) and in their own schema
+    $mods = @{ 'pim.usp_applyaccess' = (Get-PimSqlVaAccessSignerPrefix); 'pim.usp_accessfacts' = 'pim_facts_signer'
+               'pimaccess.usp_applyaccess' = (Get-PimSqlAccessSignerPrefix); 'pimaccess.usp_accessfacts' = (Get-PimSqlAccessFactsSignerPrefix) }
     foreach ($p in Get-PimSqlVaSupportProcedureNames) { $mods["$(Get-PimSqlVaSupportSchemaName).$p".ToLowerInvariant()] = (Get-PimSqlVaSupportSignerPrefix) }
     return [pscustomobject]@{ roles = $roles; modules = $mods }
 }

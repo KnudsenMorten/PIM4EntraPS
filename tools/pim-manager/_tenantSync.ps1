@@ -89,7 +89,7 @@
 # 'pim-identities' (the recorded directory answers) and 'admin-import-reads' are written by the ENGINE's tenant-cache job
 # (engine/_shared/PIM-EngineDirectoryFacts.ps1) and only READ by the web app, which makes no Graph call of its own beyond the
 # pickers. 'tenant-org' + 'tenant-domains' are written by the same job now (the web app no longer reads Graph for them).
-$script:PimTenantCacheKinds = @('admin-tap-state','demo-group','pim-app-registrations','workload-roles','pim-identities','admin-import-reads','access-reviews','entra-roles','aus','pim-groups','azure-scopes','azure-rbac-roles','auth-methods','pim-activity','tenant-org','active-assignments','drift','coverage-report','target-check','workload-roles:defender','workload-roles:intune','workload-actions:defender','tenant-domains','powerbi-workspaces','ad-servers','managed-live','mgmt-report','department-groups')   # department-groups: GRAPH-PICKER, the Entra groups a department import asked for (the engine reads them); access-reviews: AR-ENGINE-1 (3.0.71), the access reviews the ENGINE read (Get-PimEngineAccessReviewsFact, Pro); mgmt-report: MGMT-REPORT, the latest monthly management report (.pptx) + the figure history its trends use; managed-live: the live assignments the engine matched to a definition (drift read; Review current delegations, 2026-10-07); powerbi-workspaces: REQ-DISC-2 (the discovery-powerbi job); ad-servers: §80.2 server onboarding (written by the hybrid worker)
+$script:PimTenantCacheKinds = @('admin-tap-state','demo-group','pim-app-registrations','workload-roles','pim-identities','admin-import-reads','access-reviews','entra-roles','aus','pim-groups','azure-scopes','azure-rbac-roles','auth-methods','auth-methods-state','pim-activity','pim-activity-watch','tenant-org','active-assignments','drift','coverage-report','target-check','workload-roles:defender','workload-roles:intune','workload-actions:defender','tenant-domains','powerbi-workspaces','ad-servers','managed-live','mgmt-report','department-groups')   # pim-activity-watch: STALE-YOUNG-1, since when each group is watched; auth-methods-state: AUTH-NOT-KNOWN-1, how the last read of the sign-in methods went; department-groups: GRAPH-PICKER, the Entra groups a department import asked for (the engine reads them); access-reviews: AR-ENGINE-1 (3.0.71), the access reviews the ENGINE read (Get-PimEngineAccessReviewsFact, Pro); mgmt-report: MGMT-REPORT, the latest monthly management report (.pptx) + the figure history its trends use; managed-live: the live assignments the engine matched to a definition (drift read; Review current delegations, 2026-10-07); powerbi-workspaces: REQ-DISC-2 (the discovery-powerbi job); ad-servers: §80.2 server onboarding (written by the hybrid worker)
 $script:PimTenantCacheMem   = @{}
 $script:PimTenantCacheReadErrors = @{}   # REQ 100.112: kind -> why its last read failed (Get-PimTenantCacheReadError)
 
@@ -730,12 +730,64 @@ function Get-PimTenantSyncOwnedGroups {
     return [pscustomobject]@{ byId = $byId; byTag = $byTag; source = 'store+graph' }
 }
 
+function Get-PimActivityWatchRules {
+    <# PURE. LITERAL. STALE-YOUNG-1. gapDays: a group nobody could read for longer than this is watched from the start again.
+       freshDays: a group whose last read is older than this is not judged. #>
+    return @{ gapDays = 14; freshDays = 3 }
+}
+
+function New-PimActivityWatch {
+    <#
+      PURE. STALE-YOUNG-1: since when PIM Manager watches each group, so that a young group is never called unused (PIM-STALE-003).
+        -Previous  the stored record (or $null): { groups = @( { tag; id; sinceUtc; readUtc; lastUtc } ) }
+        -Present   @{ tag (lower case) = object id } of the groups that exist in Entra ID now
+        -Answered  the same, only the groups whose activations were really read this time
+        -Activity  tag -> latest activation, as read now
+      The start is kept only for the SAME object id and without a long gap; anything else starts now. A group that gave no answer keeps
+      its record as it was. The latest activation ever seen is kept, also when Microsoft does not list it any more.
+    #>
+    param([AllowNull()][object]$Previous, [hashtable]$Present = @{}, [hashtable]$Answered = @{}, [AllowNull()][object]$Activity, [datetime]$NowUtc = [datetime]::UtcNow)
+    $now = $NowUtc.ToUniversalTime(); $gap = (Get-PimActivityWatchRules).gapDays
+    $old = @{}
+    if ($null -ne $Previous) { foreach ($g in @($Previous.groups)) { if ($g -and "$($g.tag)") { $old["$($g.tag)".ToLowerInvariant()] = $g } } }
+    $rows = foreach ($tag in @($Present.Keys | Sort-Object)) {
+        $id = "$($Present[$tag])"; $o = $old["$tag"]
+        if ($o -and "$($o.id)" -ne $id) { $o = $null }
+        if (-not $Answered.ContainsKey($tag)) { if ($o) { $o }; continue }
+        $since = $null; $last = $null
+        if ($o) {
+            $read = Get-PimUtcStamp $o.readUtc; $from = Get-PimUtcStamp $o.sinceUtc
+            if ($null -ne $read -and $null -ne $from -and $from -le $now -and ($now - $read).TotalDays -le $gap) { $since = $from }
+            $last = Get-PimUtcStamp $o.lastUtc
+        }
+        $seen = $null
+        if ($Activity -and $Activity.PSObject.Properties["$tag"]) { $seen = Get-PimUtcStamp $Activity."$tag" }
+        if ($null -ne $seen -and ($null -eq $last -or $seen -gt $last)) { $last = $seen }
+        [pscustomobject][ordered]@{ tag = "$tag"; id = $id; sinceUtc = $(if ($null -ne $since) { $since } else { $now }).ToString('o'); readUtc = $now.ToString('o'); lastUtc = $(if ($null -ne $last) { $last.ToString('o') } else { '' }) }
+    }
+    return [pscustomobject][ordered]@{ refreshedUtc = $now.ToString('o'); groups = @($rows) }
+}
+
+function Save-PimActivityWatch {
+    # STALE-YOUNG-1: written right after the group activity was read. A record that could not be READ is never overwritten: the groups then
+    # are "too early to say" until the next good read. Never fails the refresh.
+    param([AllowNull()][object]$Activity)
+    try {
+        if ($null -eq $script:PimActivityPresent) { return }
+        $prev = Get-PimTenantCacheEntry -Kind 'pim-activity-watch'
+        $why = if ($null -eq $prev) { Get-PimTenantCacheReadError -Kind 'pim-activity-watch' } else { '' }
+        if ($why) { throw "the record so far could not be read: $why" }
+        [void](Set-PimTenantCacheEntry -Kind 'pim-activity-watch' -Value (New-PimActivityWatch -Previous $prev -Present $script:PimActivityPresent -Answered $script:PimActivityAnswered -Activity $Activity))
+    } catch { Write-Warning "  [tenant-sync] since when the groups are watched was not saved, so no group is called unused for now: $($_.Exception.Message)" }
+}
+
 function Get-PimGroupActivityFromTenant {
     # groupTag-lower -> the latest SELF-ACTIVATION (ISO UTC) of each solution-owned PIM group. Groups never activated
     # are simply absent (PIM-STALE-003 then reports "never activated"). One request per group
     # (GET .../group/assignmentScheduleRequests?$filter=groupId eq '<id>' -- the API REQUIRES a groupId or
     # principalId filter). Needs PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup (the engine already holds it).
     # 2.4.371: the owned-group set resolves in the Manager too (Get-PimTenantSyncOwnedGroups) -- no engine dependency.
+    $script:PimActivityPresent = $null; $script:PimActivityAnswered = @{}   # STALE-YOUNG-1: which groups exist, and which really answered
     $owned = Get-PimTenantSyncOwnedGroups
     $map = [ordered]@{}
     # 2.4.540 (internal 2026-10-09, mail "too many requests"): ~377 single GETs one after another were throttled (429)
@@ -797,6 +849,7 @@ function Get-PimGroupActivityFromTenant {
                 throw
             }
         }
+        $script:PimActivityAnswered[$tag.ToLowerInvariant()] = "$gid"
         $last = $null
         foreach ($q in @($reqs)) {
             if ("$($q.action)" -ine 'selfActivate') { continue }
@@ -809,6 +862,9 @@ function Get-PimGroupActivityFromTenant {
             if (-not $map.Contains($k) -or ([datetime]$map[$k]) -lt $last) { $map[$k] = $last.ToString('o') }
         }
     }
+    $present = @{}
+    foreach ($gid in @($owned.byId.Keys | Sort-Object)) { $t = "$($owned.byId[$gid].tag)".Trim().ToLowerInvariant(); if ($t) { $present[$t] = $(if ($script:PimActivityAnswered.ContainsKey($t)) { $script:PimActivityAnswered[$t] } else { "$gid" }) } }
+    $script:PimActivityPresent = $present
     return [pscustomobject]$map
 }
 # ---------------------------------------------------------------------------
@@ -851,6 +907,14 @@ function Set-PimActivityLastReadUtc {
         try { Set-PimSqlSetting -ConnectionString $cs -Name 'PimActivityReadUtc' -Value $WhenUtc.ToUniversalTime().ToString('o') | Out-Null }
         catch { Write-Warning "[tenant-sync] pim-activity: the last-read time was not saved ($($_.Exception.Message)) -- the next restart reads the activity list again." }
     }
+}
+
+function Save-PimAuthMethodsState {
+    # AUTH-NOT-KNOWN-1: how the last read of the administrators' sign-in methods went, so the check can say why it does not know them:
+    # state = read | refused (Microsoft said no: the right is missing) | failed (anything else). Never fails the refresh.
+    param([Parameter(Mandatory)][ValidateSet('read', 'refused', 'failed')][string]$State, [string]$Reason = '')
+    try { [void](Set-PimTenantCacheEntry -Kind 'auth-methods-state' -Value ([ordered]@{ state = $State; atUtc = [datetime]::UtcNow.ToString('o'); reason = "$Reason" })) }
+    catch { Write-Warning "  [tenant-sync] how the read of the sign-in methods went was not saved: $($_.Exception.Message)" }
 }
 
 # Single-flight lock so concurrent UI refresh requests don't hammer Graph.
@@ -1017,6 +1081,8 @@ function Invoke-PimTenantListRefresh {
                 }
                 if ($step.map) {
                     $path  = Set-PimTenantCacheEntry -Kind $kind -Value $items
+                    if ($kind -eq 'pim-activity') { Save-PimActivityWatch -Activity $items }
+                    if ($kind -eq 'auth-methods') { Save-PimAuthMethodsState -State 'read' }
                     $count = @($items.PSObject.Properties).Count
                 } else {
                     $path  = Write-PimTenantCache -Kind $kind -Items $items
@@ -1027,6 +1093,7 @@ function Invoke-PimTenantListRefresh {
                 }
                 $results[$kind] = @{ ok = $true; count = $count; path = $path }
             } catch {
+                if ($kind -eq 'auth-methods') { Save-PimAuthMethodsState -State $(if ("$($_.Exception.Message)" -like 'PERMISSION:*') { 'refused' } else { 'failed' }) -Reason "$($_.Exception.Message)" }
                 if ($step.optional -and "$($_.Exception.Message)" -like 'PERMISSION:*') {
                     # Not a failure: the permission is a deployment choice, and the validator already says the check
                     # is skipped and why. Reported so it is visible, never counted against the refresh.

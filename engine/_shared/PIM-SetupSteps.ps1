@@ -424,7 +424,7 @@ function Get-PimSetupSecretPlainCount {
 # and one SID), never the principals. Absent / unsigned / not answered = $null (unknown) -- the caller keeps today's read.
 # Here: the caller's half (PURE text + parser, and one reader that never throws), loaded by the heartbeat AND the updater.
 # ---------------------------------------------------------------------------------------------------------------------
-function Get-PimAccessFactsProcedureName { <# PURE. The procedure (a literal; PIM-SqlAccess.ps1 creates it under this name). #> return '[pim].[usp_AccessFacts]' }
+function Get-PimAccessFactsProcedureName { <# PURE. The procedure's name in the schema pim (a literal; PIM-SqlAccess.ps1). #> return '[pim].[usp_AccessFacts]' }
 
 function Get-PimAccessFactsCallSql {
     <#
@@ -439,7 +439,8 @@ function Get-PimAccessFactsCallSql {
     $ids = @(@($AppIds) | ForEach-Object { $g = [guid]::Empty; if ([guid]::TryParse("$_".Trim(), [ref]$g) -and $g -ne [guid]::Empty) { $g.ToString() } } | Select-Object -Unique)
     $rt = @(@($RuntimeUsers) | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match $safe } | Select-Object -Unique)
     $du = $(if ("$DbUserName".Trim() -match $safe) { "N'$("$DbUserName".Trim())'" } else { 'NULL' })
-    return ("EXEC $(Get-PimAccessFactsProcedureName) @AppIds = N'$($ids -join ',')', @DbUserName = $du, @RuntimeUsers = N'$($rt -join ',')';")
+    # OWN-PLACE-1: the procedure in the schema pimaccess where it is there, else by its name in the schema pim
+    return ("DECLARE @pimFacts NVARCHAR(100) = CASE WHEN OBJECT_ID(N'pimaccess.usp_AccessFacts') IS NOT NULL THEN N'[pimaccess].[usp_AccessFacts]' ELSE N'$(Get-PimAccessFactsProcedureName)' END; EXEC @pimFacts @AppIds = N'$($ids -join ',')', @DbUserName = $du, @RuntimeUsers = N'$($rt -join ',')';")
 }
 
 function ConvertFrom-PimSetupStepSid {
@@ -583,6 +584,16 @@ function New-PimSetupSteps {
         if ($sagIn -eq $true) { & $set 'support-not-sql-admin' 'missing' "SECURITY: the Invardia Support app is $(if ($sagAs) { $sagAs } else { 'member or owner' }) of the SQL admin group and may never be. Invardia looks at it; PIM Manager takes nothing away itself" $sagAt }
         elseif ($sagIn -eq $false) { & $set 'support-not-sql-admin' 'ok' 'the Invardia Support app is neither a member nor an owner of the SQL admin group' $sagAt }
         else { & $set 'support-not-sql-admin' 'unknown' 'not determined: whether the Invardia Support app is a member or an owner of the SQL admin group could not be read' $sagAt }
+    }
+    # SUPPORT-CLOSE-READ-1: a support session whose end has passed and that has no closing time is never called closed (first: a detail is cut)
+    if (Get-Command Get-PimSupportSessionByTime -ErrorAction SilentlyContinue) {
+        $sbt = Get-PimSupportSessionByTime -Record (ConvertTo-PimSetupStepObject (Get-PimSetupStepField $Facts 'SupportConsent')) -NowUtc $now
+        if ($sbt.count) { $res['support-not-sql-admin'].detail = "$($sbt.count) support session(s): $($sbt.text) (latest end $($sbt.endUtc)); $($res['support-not-sql-admin'].detail)" }
+    }
+    # and a close that is not proven for a day, or that does not end by itself, is this step's: one step is one task at Invardia, however often it is sent
+    if (Get-Command Get-PimSupportCloseUnproven -ErrorAction SilentlyContinue) {
+        $scu = Get-PimSupportCloseUnproven -Record (ConvertTo-PimSetupStepObject (Get-PimSetupStepField $Facts 'SupportConsent')) -NowUtc $now
+        if ($scu) { $res['support-not-sql-admin'].state = 'missing'; $res['support-not-sql-admin'].detail = "$scu; $($res['support-not-sql-admin'].detail)" }
     }
     if ($null -eq $ssa) { & $set 'support-sql' 'unknown' 'not read: the Support app''s database access was not checked this heartbeat' $null }
     else {

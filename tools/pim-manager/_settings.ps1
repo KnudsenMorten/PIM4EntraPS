@@ -811,6 +811,45 @@ function Get-PimManagerSupportEnd {
     return $o
 }
 
+function Get-PimManagerSupportLast {
+    <#
+      SUPPORT-CLOSE-READ-1, for the Support access card: { text; endUtc } = the newest support session when it ended by its time and no closing
+      was recorded, else the database part of its close: proven or not; { groupText; groupState (clean | found | unread); groupReadUtc; groupToInvardia } = what the engine last read in the group
+      that administers the SQL server; groupToInvardia = that reading went to Invardia. -NoGroup: the caller is an application (also Invardia's own can
+      ask), not a person at the page: nothing about the group. Nothing to say = ''. Read only, never throws; no id and nothing of the records leaves the server.
+    #>
+    param([string]$ConnectionString = '', [datetime]$NowUtc = ([datetime]::UtcNow), [switch]$NoGroup)
+    $o = [ordered]@{ text = ''; endUtc = ''; groupText = ''; groupState = ''; groupReadUtc = ''; groupToInvardia = $true }
+    $rec = $null; $recRead = $false
+    try {
+        $rec = Get-PimSupportGroupRecord -ConnectionString $ConnectionString; $recRead = $true
+        $newest = @($(if ($rec -and $rec -isnot [string]) { $rec.sessions })) | Where-Object { $null -ne $_ } | Select-Object -First 1
+        $t = Get-PimSupportSessionByTime -Record ([pscustomobject]@{ sessions = @($newest) }) -NowUtc $NowUtc
+        if ($t.count) { $o.text = $t.text; $o.endUtc = $t.endUtc }
+        elseif ("$(Get-PimSupportGroupField $rec 'closeProof')" -and ($cu = ConvertTo-PimSupportGroupUtc (Get-PimSupportGroupField $rec 'closeCheckedUtc'))) {
+            $o.endUtc = Format-PimSupportGroupUtc $cu
+            $o.text = $(switch ("$(Get-PimSupportGroupField $rec 'closeProofDb')") { 'proven' { 'the access to the database is closed, read back from the database' } { $_ -in @('open', 'held') } { 'the access to the database is NOT closed' } default { 'not proven that the access to the database is closed: the database could not be read' } })
+        }
+    } catch { }
+    if ($NoGroup) { return $o }
+    try {
+        $ended = (Get-PimSupportGroupEnd -Record $rec -NowUtc $NowUtc).atUtc
+        $k = Get-PimSqlTenantCache -ConnectionString $ConnectionString -Kind (Get-PimSupportGroupKind)
+        $s = Get-PimSupportGroupState $k; $at = ConvertTo-PimSupportGroupUtc (Get-PimSupportGroupField $k 'readUtc')
+        if ($s.state -and $at -le $NowUtc.ToUniversalTime().AddMinutes(5)) {
+            $o.groupState = $s.state; $o.groupText = $s.text; $o.groupReadUtc = Format-PimSupportGroupUtc $at; $o.groupToInvardia = [bool](Get-PimSupportGroupField $k 'toInvardia')
+            # a reading that is older than the end of the last session says nothing about now
+            if ($ended -and $at -le $ended) { $o.groupState = 'unread'; $o.groupText = "not read since the last support session ended (the reading before that: $($s.text))" }
+            elseif (-not $recRead -and $s.state -eq 'clean') { $o.groupState = 'unread'; $o.groupText = "when the last support session ended could not be read, so this reading may be from before that: $($s.text)" }
+        }
+        elseif ($ended) { $o.groupState = 'unread'; $o.groupText = 'not read yet since the last support session ended' }
+        $cw = ConvertTo-PimSupportGroupUtc (Get-PimSupportGroupField $rec 'closeWaitsUtc')
+        if ($o.groupState -eq 'unread' -and $cw -and $cw -le $NowUtc.ToUniversalTime().AddHours(-24)) { $o.groupText += '. This has been so for more than 24 hours, so somebody has to look at it' }
+        elseif ($o.groupState -eq 'found') { $o.groupText += ". $(Get-PimSupportGroupWhoRemoves -Block $k -Ended ("$(Get-PimSupportGroupField $rec 'closeProofAction')" -eq 'remove-user'))" }
+    } catch { $o.groupState = 'unread'; $o.groupText = 'what was read last could not be fetched from the database' }
+    return $o
+}
+
 function Get-PimManagerSupportDbAccess {
     <#
       R8-07: what Invardia support can do in the database NOW, for the Support access card. Read only, through the signed state

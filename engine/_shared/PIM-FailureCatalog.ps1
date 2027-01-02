@@ -241,7 +241,7 @@ $script:PimFailureRules = @(
        match = { param($m, $row) $m -match '(?i)\[PLATFORM-EVENT\]' }
        title = 'Microsoft Azure stopped a run'
        cause = 'Microsoft Azure, not your setup and not PIM Manager, stopped this run before it finished: it moved the work to other hardware, did planned maintenance, or had a service problem. Azure''s own record says so. What the run had not done yet was not changed.'
-       remedy = 'Nothing to do for you: PIM Manager starts the job again once by itself within a few minutes, and then on its normal turn.'
+       remedy = 'Nothing to do for you: PIM Manager starts the job again by itself. The text of the run says when.'
        retryable = $true; severity = 'transient'
        fixes = @() }
     @{ code = 'ENDED-UNKNOWN'

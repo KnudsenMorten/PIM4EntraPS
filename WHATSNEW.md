@@ -1,5 +1,73 @@
 # What's new in PIM Manager
 
+## 3.1.126 · 2027-01-01 · Security
+
+This is a security release. PIM Manager makes a first sign-in pass by itself only for an account it made, and a stopped update is finished by itself. Good to know: after this update, SuperAdmins see "Guard mode: Strict" for 24 hours. It is a reminder to check the changes, and no limit is changed.
+
+### New features
+
+- **A stopped update goes on by itself** - If an update is stopped halfway, the next check or the next night finishes it. The check comes every 15 minutes. There are three tries at most. If it still isn't done, the SuperAdmins are told.
+- **The update job needs less memory** - The update job uses less memory, and writes down how much it used. That shows why an update was stopped.
+
+### Fixes
+
+- **The first sign-in pass** - PIM Manager makes a first sign-in pass by itself only for an account it made. For other administrators the page Accounts & TAP says what to do.
+- **A pass you order** - A pass is only made when it is clear whose account it is and who gets it. If it isn't, no pass is made, the old one stays, and PIM Manager says what to do. Sometimes that takes a SuperAdmin.
+- **The same program as 3.1.125** - This version has the same program as 3.1.125, with a new number.
+
+## 3.1.125 · 2027-01-01 · Security
+
+This is a security release. PIM Manager makes a first sign-in pass by itself only for an account it made, and a stopped update is finished by itself.
+
+### New features
+
+- **A stopped update goes on by itself** - If an update is stopped halfway, the next check or the next night finishes it. The check comes every 15 minutes. There are three tries at most. If it still isn't done, the SuperAdmins are told.
+- **The update job needs less memory** - The update job uses less memory, and writes down how much it used. That shows why an update was stopped.
+
+### Fixes
+
+- **The first sign-in pass** - PIM Manager makes a first sign-in pass by itself only for an account it made. For other administrators the page Accounts & TAP says what to do.
+- **A pass you order** - A pass is only made when it is clear whose account it is and who gets it. If it isn't, no pass is made, the old one stays, and PIM Manager says what to do. Sometimes that takes a SuperAdmin.
+
+## 3.1.124 · 2026-12-31 · Feature update
+
+PIM Manager asks for your emergency accounts and is careful with Global Administrators until one is named, and a new hybrid worker server costs less.
+
+### New features
+
+- **Name your emergency accounts** - On the page Emergency access a SuperAdmin adds the sign-in name, writes a reason and saves. If your company uses a second person for approvals, another SuperAdmin approves it first. From then on the account is protected.
+- **Until an emergency account is named** - Global Administrator is taken from somebody who has it permanently only after a SuperAdmin says that this is an ordinary administrator. Another administrator is told so, and nothing is changed.
+- **Your own programs: Revoke and Make eligible** - While no emergency account is named, PIM Manager refuses these from a program when the account has Global Administrator permanently. Nothing is changed. Name your emergency accounts first, or let a SuperAdmin do it on the page.
+- **The hybrid worker server** - A new hybrid worker server gets no NAT gateway of its own, which saves that part of the Azure cost. Its way out is tested at the build and after every update. A gateway you already have stays.
+- **Smaller news** - An import says when an account looks like an emergency account, and offers to name it as one. Home names a user or role in the administrator roles of its database that PIM Manager didn't make. Nothing is taken away.
+
+### Fixes
+
+- **When Azure can't build the server** - The setup of the hybrid worker server first reads whether Azure offers the size and the region to you. If Azure has no room, it says why, and tries the next size when you did not choose one.
+- **Requests for temporary access** - When no owner can be asked, the person who asked reads why it waits, in the portal and by mail. The owners are asked as soon as they are known. After 24 hours it ends, and that is said too.
+- **The card Support access** - After a support session it shows whether the access to the database is closed, and whether anything of Invardia's access is left in the group that administers the database: when that was read, or why not.
+- **An account you chose to delete** - Admin accounts says why an account you chose to delete is still there, and what to do.
+
+## 3.1.123 · 2026-12-31 · Feature update
+
+A newer change is never overwritten by an older one, a save is done completely or not at all, and accounts in your own Active Directory can be switched off without a yes.
+
+### New features
+
+- **Your own programs and the API: read first** - A program that changes administrators, departments, companies, end dates or the access list must also send what it had read before. Otherwise nothing is saved: it gets answer 409, and readField names the missing field.
+- **Accounts in your own Active Directory** - On Guards a SuperAdmin can choose that accounts seen for the first time, that should already be off, are switched off without a yes. Until then PIM Manager asks first.
+- **A newer change stays** - If somebody changed the same line after you opened it, you see both values and choose. Imports and most planned jobs follow this too. The fetch from a managing company can still overwrite when a shared group is renamed.
+- **Saved means saved** - All lists in one save are saved together, or none. A save that needs a second person changes nothing before the yes. What you prepared comes back in the same browser after a new sign-in, for 7 days.
+- **Stronger protection** - Raising a guard limit, or switching off the second person for a release, can also need a second SuperAdmin. Changes to emergency accounts are refused at once. Owners, sponsors and approvers are picked from the list of people.
+
+### Fixes
+
+- **Exactly one administrator or group** - Importing exactly one administrator, or duplicating a group to exactly one new name, did not work. Both work now. In an earlier version, make that one by hand.
+- **Discovery** - Discovery opens with nothing ticked, and says who gets access before you prepare a suggestion.
+- **Importing departments** - An owner that is already set stays. If the file or Entra has another owner, you see both and choose.
+- **Accounts that should go off** - In your own Active Directory: if the mail about accounts that wait for your yes can't be sent, the other accounts still go off, and the Jobs page says that the mail failed.
+- **Smaller fixes** - A job that Azure stopped starts again by itself. What you type in a list stays when new data arrives. A new package is asked for at once when you change which companies a right reaches.
+
 ## 3.1.122 · 2026-12-30 · Security
 
 A right you take back stays away, a person who leaves is finished only when Microsoft shows it, and a failed update is handled more safely.

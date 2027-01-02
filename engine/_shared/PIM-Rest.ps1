@@ -2239,6 +2239,7 @@ function Get-PimMailAccountState {
     PASS-RIGHT-PERSON-1: is there still somebody behind this address? Asked of Microsoft: an account (address, sign-in name or another
     address of it), else a group. Returns @{ state; why }:
       ok      an account that is on, a group, a mail contact, or an address outside this company (Microsoft can't know everybody there)
+      other   the address was chosen as owner, and belongs to another account now (TYPED-OWNER-1)
       off     the account is switched off      gone    an address of this company that no account, group or contact has (a dynamic
                                                        distribution list and a public folder can't be seen, so they count as this)
       unread  no answer: never taken for "ok" and never for "gone"
@@ -2257,7 +2258,16 @@ function Get-PimMailAccountState {
     $groupBy = [uri]::EscapeDataString("mail eq '$q' or proxyAddresses/any(p:p eq 'smtp:$q')")
     $users = @(& $Reader "/users?`$filter=$byName&`$select=id,userPrincipalName,mail,accountEnabled" | Where-Object { $_ })
     if (-not $users.Count) { $users = @(& $Reader "/users?`$filter=$byOther&`$select=id,userPrincipalName,mail,accountEnabled" | Where-Object { $_ }) }
-    if ($users.Count) {
+    if ($users.Count -and (Get-Command Read-PimOwnerRecord -ErrorAction SilentlyContinue)) {
+      $rec = Read-PimOwnerRecord; $tid = Get-PimOwnerTenant
+      if (-not $rec.ok) { return @{ state = 'unread'; why = "it could not be read who was chosen as '$a'" } }
+      if ((Get-PimOwnerVerdict -Address $a -Id '' -Map $rec.map -TenantId $tid) -eq 'other') {
+        $users = @($users | Where-Object { (Get-PimOwnerVerdict -Address $a -Id "$($_.id)" -Map $rec.map -TenantId $tid) -eq 'same' })
+        if (-not $users.Count) { $answer = @{ state = 'other'; why = "'$a' belongs to another account now than when this owner was chosen. Confirm the owner under Reviews & controls > Departments & owners" } }
+      }
+    }
+    if ($answer) { }
+    elseif ($users.Count) {
       if (@($users | Where-Object { "$($_.accountEnabled)" -eq 'True' }).Count) { $answer = @{ state = 'ok'; why = '' } }
       elseif (@($users | Where-Object { "$($_.accountEnabled)" -ne 'False' }).Count) { return @{ state = 'unread'; why = "it could not be read whether the account of '$a' is on" } }
       else { $answer = @{ state = 'off'; why = "the account of '$a' is switched off" } }
@@ -2302,9 +2312,9 @@ function Get-PimPassRecipientPlan {
   foreach ($o in $written) {
     if (-not (Test-PimMailForwardAddressIsReal -Value $o)) { $bad += "'$o' is not a mail address"; continue }
     $s = if ($AccountState) { & $AccountState $o } else { @{ state = 'ok' } }
-    if ("$($s.state)" -eq 'ok') { $good += $o } else { $bad += "$($s.why)"; if ("$($s.state)" -notin 'off', 'gone') { $notRead = $true } }
+    if ("$($s.state)" -eq 'ok') { $good += $o } else { $bad += "$($s.why)"; if ("$($s.state)" -notin 'off', 'gone', 'other') { $notRead = $true } }
   }
-  $fix = 'Correct the owners of the department (Access > Departments & owners), or give this administrator an own mail address'
+  $fix = 'Correct the owners of the department (Reviews & controls > Departments & owners), or give this administrator an own mail address'
   if ($notRead -and -not $good.Count) { return (& $hold "no owner of the department '$dept' can get it now: $($bad -join '; ')") }
   if ($bad.Count) { $owners[$dept] = $good -join ';'; $plan = Get-PimAdminMailRecipientPlan -Row $Row -DepartmentOwners $owners }
   if ("$($plan.source)" -eq 'manager-legacy' -and $AccountState) {

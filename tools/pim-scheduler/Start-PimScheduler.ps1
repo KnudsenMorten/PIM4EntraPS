@@ -220,6 +220,8 @@ if (Test-Path -LiteralPath "$shared\PIM-EngineAzureAccess.ps1") { . "$shared\PIM
 . "$shared\PIM-Uplink.ps1"
 # SEC-92 ALIGN (framework SECAUDIT-1a): the uplink cycle sweeps ended time-limited support grants (the marker on the Support app's database user).
 . "$shared\PIM-SupportJit.ps1"
+# SUPPORT-CLOSE-READ-1: after a support session the same job reads the group that administers the SQL server.
+. "$shared\PIM-SupportGroup.ps1"
 # PIM 100.10 (framework 8.7 UPLINK-SETUP): the setup report + the control list (one source with Home) + the ring resolver.
 . "$shared\PIM-UplinkSetup.ps1"
 # §95.4: job 'install-key' -- claim the Invardia install key (OFF unless 'updates.invardia'); the uplink + Pro updates use it.
@@ -700,7 +702,7 @@ $engineHandler = {
     $outcome = $null
     if ($bad.Count -and (Get-Command Get-PimEngineRunOutcome -ErrorAction SilentlyContinue)) { $outcome = Get-PimEngineRunOutcome -Results @($res) }
     if ($outcome -and $outcome.outcome -eq 'held') {
-        $sumH = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)$(if ($_.PSObject.Properties['notRead'] -and [int]$_.notRead) { " (not read: $([int]$_.notRead))" })" }
+        $sumH = @($res) | ForEach-Object { Format-PimEngineScopeCounts -Result $_ }
         return (New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ held=$true; heldCount=[int]$outcome.heldCount; holds=@($outcome.holds)
             detail=("engine $mode [$scope] " + ($sumH -join ' ') + " -- NEEDS APPROVAL: " + $outcome.detail) })
     }
@@ -718,7 +720,7 @@ $engineHandler = {
         $__allItems = @(Add-PimFailureFirstSeen -Failures @(Set-PimPersonNotFoundWait -NowUtc $now -Failures @($__failedScopes | ForEach-Object { if ($_.PSObject.Properties['failures']) { @($_.failures) } })))   # WAIT-ENDS-1; PERSON-NOT-FOUND-1: waits in its first hour
         $__unboundAny = @($bad | Where-Object { "$($_.detail)" -match 'no provider for scope' }).Count
         if (-not $__unboundAny -and $__allItems.Count -and (Test-PimEngineFailuresAreAllTransient -Failures $__allItems -NowUtc $now)) {
-            $sumW = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)$(if ($_.PSObject.Properties['notRead'] -and [int]$_.notRead) { " (not read: $([int]$_.notRead))" })" }
+            $sumW = @($res) | ForEach-Object { Format-PimEngineScopeCounts -Result $_ }
             $waitTxt = if (Get-Command Format-PimFailureSummary -ErrorAction SilentlyContinue) { Format-PimFailureSummary -Failures $__allItems } else { "$($__allItems.Count) item(s) waiting" }
             return (New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ waiting=[int]$__allItems.Count
                 detail=("engine $mode [$scope] " + ($sumW -join ' ') + ' -- ' + $waitTxt) })
@@ -741,7 +743,7 @@ $engineHandler = {
         $__rdHolds = @($__rdItems | Where-Object { Test-PimEngineFailureIsApprovalHold $_ }).Count
         $__rdRestOk = (-not $__rdRest.Count) -or ((Get-Command Test-PimEngineFailuresAreAllTransient -ErrorAction SilentlyContinue) -and (Test-PimEngineFailuresAreAllTransient -Failures $__rdRest -NowUtc $now))
         if (-not $__rdUnbound -and -not $__rdUnitemised -and -not $__rdHolds -and $__rdRows.Count -and $__rdRestOk) {
-            $sumD = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)$(if ($_.PSObject.Properties['notRead'] -and [int]$_.notRead) { " (not read: $([int]$_.notRead))" })" }
+            $sumD = @($res) | ForEach-Object { Format-PimEngineScopeCounts -Result $_ }
             $rdTxt = Format-PimRowDataWarning -Failures $__rdRows
             $wtTxt = if ($__rdRest.Count -and (Get-Command Format-PimFailureSummary -ErrorAction SilentlyContinue)) { ' ' + (Format-PimFailureSummary -Failures $__rdRest) } else { '' }
             return (New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ warning=$true; warningKind='customer-data'; warningSummary=$rdTxt
@@ -753,7 +755,7 @@ $engineHandler = {
     # skipped as "unchanged", and a trigger stays queued (Invoke-PimTickJobRun). A real failure beside it still fails the run below.
     $__srHeld = if (Get-Command Get-PimSignedRunHeld -ErrorAction SilentlyContinue) { [int](Get-PimSignedRunHeld -RunId "$($global:PIM_JobCorrelationId)") } else { 0 }
     if (-not $whatIf -and $__srHeld -gt 0 -and -not $bad.Count) {
-        $sumS = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)$(if ($_.PSObject.Properties['notRead'] -and [int]$_.notRead) { " (not read: $([int]$_.notRead))" })" }
+        $sumS = @($res) | ForEach-Object { Format-PimEngineScopeCounts -Result $_ }
         $__cnt = New-PimEngineRunResult -Results @($res) -Fields @{}   # DRIFT-LINE-TRUE-1: the change counts of this run
         return [pscustomobject]@{ ran=$true; appliedChanges=$__cnt.appliedChanges; changesLeft=$__cnt.changesLeft; waiting=$__srHeld; warning=$true; warningKind='sign-in-proof-setting'; whatIf=$false
             detail=("engine $mode [$scope] " + ($sumS -join ' ') + " -- WARNING: $__srHeld change(s) wait, $(Get-PimSignedModeHeldText). The next run tries again") }
@@ -796,11 +798,11 @@ $engineHandler = {
         $__admTxt = Get-PimEngineAdminHoldText -Results @($res)   # a failed run stays failed; what it holds is named with it
         throw ("[scheduler] engine job '$($job.name)' FAILED: " + ($parts -join ' | ') + $__appliedTxt + $(if ($__admTxt) { " | HELD: $__admTxt" }))
     }
-    $sum = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)$(if ($_.PSObject.Properties['notRead'] -and [int]$_.notRead) { " (not read: $([int]$_.notRead))" })" }
+    $sum = @($res) | ForEach-Object { Format-PimEngineScopeCounts -Result $_ }
     # REQ-U (2.4.378): scope WARNINGS (e.g. "group X has a Workload but its binding provider is turned off", or an area
     # NOT CHECKED) reach the run's summary line -- the Jobs page and the run record -- not only the captured log.
     $warns = @(@($res) | ForEach-Object { $sc = "$($_.scope)"; if ($_.PSObject.Properties['warnings']) { @($_.warnings) | Where-Object { "$_".Trim() } | ForEach-Object { "${sc}: $_" } } })
-    $warns = @($warns | Where-Object { "$_" -notmatch '\[(LAST-GLOBAL-ADMIN|ADMIN-CHECK-RETRY|SETTINGS-NOT-READ)\]' })   # New-PimEngineRunResult says what the administrator check holds and what waits for the settings
+    $warns = @($warns | Where-Object { "$_" -notmatch '\[(LAST-GLOBAL-ADMIN|ADMIN-CHECK-RETRY|EMERGENCY-UNNAMED|SETTINGS-NOT-READ)\]' })   # New-PimEngineRunResult says what the administrator check holds and what waits for the settings
     $notChk = @(@($res) | Where-Object { $_.PSObject.Properties['notChecked'] -and $_.notChecked } | ForEach-Object { "$($_.scope) NOT CHECKED ($($_.skippedReason)$($_.error))" })
     $tail = ''
     # PIM 100.93: a policy scope says in plain words what it found -- "12 settings wait for your choice; 0 changes". Information,
@@ -832,11 +834,13 @@ $engineHandler = {
     # R3-07: a scope NOT CHECKED (the scope gate waited out its 900 s for another run's area, a soft read failure) makes the run
     # a WARNING -- it used to be recorded green 'completed' with warning false. A feature switched off is not one.
     $__ncWarn = @(Get-PimNotCheckedWarnScopes -Results @($res))
+    $__nmWarn = @($warns | Where-Object { "$_" -match 'no first-time pass was made and nothing was sent' } | ForEach-Object { "$_" -replace '^[^:]+:\s*', '' })   # PASS-NOT-MADE-SAID-1: a run that made no pass is not simply ok
     $__urWarn = @(@($res) | Where-Object { $_ -and $_.PSObject.Properties['unreadGroups'] -and @($_.unreadGroups).Count })   # NO-LIST-IS-NOT-READ-1, UNREAD-IS-NOT-ABSENT-1: rows wait
     if ($__urWarn.Count) { $tail += " | rows wait in [$(@($__urWarn | ForEach-Object { "$($_.scope)" }) -join ', ')], because what they name could not be read [ROWS-WAIT]" }
     $__urDay = [bool]($__rrMode -and -not $whatIf -and $__urWarn.Count -and (Test-PimSettingsUnreadForADay -JobName "$($job.name)" -NowUtc $now -Tag 'ROWS-WAIT'))
     $__swDay = [bool]($__rrMode -and -not $whatIf -and @(@($res) | Where-Object { $_ -and $_.PSObject.Properties['settingsWait'] -and $_.settingsWait }).Count -and (Test-PimSettingsUnreadForADay -JobName "$($job.name)" -NowUtc $now))
     $__out = New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ detail=("engine $mode [$scope] " + ($sum -join ' ') + $tail); warnings=@($warns); notChecked=@($notChk); warning=[bool]($__ledgerWarn.Count -gt 0 -or $__decWarn.Count -gt 0 -or $__ncWarn.Count -gt 0 -or $__urWarn.Count -gt 0) }
+    if ($__nmWarn.Count -and -not $whatIf -and -not $__out.warning) { $__out.warning = $true; $__out | Add-Member -NotePropertyMembers ([ordered]@{ warningKind = 'customer-data'; warningSummary = ($__nmWarn -join '; ') }) -Force }   # the customer's own mail setup
     if ($__swDay -or $__urDay) { throw "[scheduler] $(if ($__swDay) { 'removals' } else { 'rows' }) have waited for a day: $($__out.detail)" }   # the rest of this run is done
     $__out
 }

@@ -13,6 +13,55 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.126 -- 2027-01-01
+
+Type: Security update
+
+- New: If an update is stopped halfway, the next check or the next night finishes it. The check comes every 15 minutes. There are three tries at most. If it still isn't done, the SuperAdmins are told.
+- New: The update job uses less memory, and writes down how much it used. That shows why an update was stopped.
+- Fix: PIM Manager makes a first sign-in pass by itself only for an account it made. For other administrators the page Accounts & TAP says what to do.
+- Fix: A pass is only made when it is clear whose account it is and who gets it. If it isn't, no pass is made, the old one stays, and PIM Manager says what to do. Sometimes that takes a SuperAdmin.
+- Fix: This version has the same program as 3.1.125, with a new number.
+
+## 3.1.125 -- 2027-01-01
+
+Type: Security update
+
+- New: If an update is stopped halfway, the next check or the next night finishes it. The check comes every 15 minutes. There are three tries at most. If it still isn't done, the SuperAdmins are told.
+- New: The update job uses less memory, and writes down how much it used. That shows why an update was stopped.
+- Fix: PIM Manager makes a first sign-in pass by itself only for an account it made. For other administrators the page Accounts & TAP says what to do.
+- Fix: A pass is only made when it is clear whose account it is and who gets it. If it isn't, no pass is made, the old one stays, and PIM Manager says what to do. Sometimes that takes a SuperAdmin.
+
+## 3.1.124 -- 2026-12-31
+
+Type: Feature update
+
+- New: Name your emergency accounts. On the page Emergency access a SuperAdmin adds the sign-in name, writes a reason and saves. If your company uses a second person for approvals, another SuperAdmin approves it first. Until one is named, Global Administrator is taken from somebody who has it permanently only after a SuperAdmin's yes.
+- New: Until an emergency account is named: only a SuperAdmin can say that a permanent Global Administrator is an ordinary administrator, and then take the role away. Another administrator is told so, and nothing is changed. Once an account is named, and approved where needed, it is protected, also in a run that has started.
+- New: When you import an account that looks like an emergency account, PIM Manager says so and offers to name it as one.
+- New: A new hybrid worker server gets no NAT gateway of its own, which saves that part of the Azure cost. Its way out is tested at the build and after every update. A gateway you already have stays.
+- New: If a user or a role that PIM Manager didn't make is in one of the administrator roles of its database, Home names it, the update goes on and nothing is taken away.
+- Fix: The setup of the hybrid worker server first reads whether Azure offers the size and the region to you. If Azure has no room, it says why, and tries the next size when you did not choose one.
+- Fix: When no owner can be asked about a request for temporary access, the person who asked reads why it waits, in the portal and by mail. The owners are asked as soon as they are known. After 24 hours it ends, and that is said too. A request through the request API waits in the same way.
+- Fix: After a support session the card Support access shows whether the access to the database is closed, and whether anything of Invardia's access is left in the group that administers the database: when that was read, or why not.
+- Fix: Admin accounts says why an account you chose to delete is still there, and what to do.
+- **Upgrade note:** Does a program of yours call Revoke or Make eligible? While no emergency account is named, PIM Manager refuses it and changes nothing when the account has Global Administrator permanently. Name your emergency accounts first, or let a SuperAdmin do it on the page.
+
+## 3.1.123 -- 2026-12-31
+
+Type: Feature update
+
+- New: A program that changes administrators, departments, companies, end dates or the access list must also send what it had read before. Otherwise nothing is saved: it gets answer 409, and readField names the missing field.
+- New: On Guards a SuperAdmin can choose that accounts seen for the first time, that should already be off, are switched off without a yes. Until then PIM Manager asks first.
+- New: If somebody changed the same line after you opened it, you see both values and choose. Imports and most planned jobs follow this too. The fetch from a managing company can still overwrite when a shared group is renamed.
+- New: All lists in one save are saved together, or none. A save that needs a second person changes nothing before the yes. What you prepared comes back in the same browser after a new sign-in, for 7 days.
+- New: Raising a guard limit, or switching off the second person for a release, can also need a second SuperAdmin. Changes to emergency accounts are refused at once. Owners, sponsors and approvers are picked from the list of people.
+- Fix: Importing exactly one administrator, or duplicating a group to exactly one new name, did not work. Both work now. In an earlier version, make that one by hand.
+- Fix: Discovery opens with nothing ticked, and says who gets access before you prepare a suggestion.
+- Fix: An owner that is already set stays. If the file or Entra has another owner, you see both and choose.
+- Fix: In your own Active Directory: if the mail about accounts that wait for your yes can't be sent, the other accounts still go off, and the Jobs page says that the mail failed.
+- Fix: A job that Azure stopped starts again by itself. What you type in a list stays when new data arrives. A new package is asked for at once when you change which companies a right reaches.
+
 ## 3.1.122 -- 2026-12-30
 
 Type: Security update

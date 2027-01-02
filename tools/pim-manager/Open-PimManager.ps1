@@ -249,6 +249,8 @@ if (Test-Path -LiteralPath $_queueDisplayLib) { . $_queueDisplayLib }
 # the web app no longer SWEEPS ended grants -- the grant job (at the grant's end) and the hourly uplink job (every run) do.
 $_supportJitLib = Join-Path $solutionRoot 'engine\_shared\PIM-SupportJit.ps1'
 if (Test-Path -LiteralPath $_supportJitLib) { . $_supportJitLib }
+$_supportGroupLib = Join-Path $solutionRoot 'engine\_shared\PIM-SupportGroup.ps1'
+if (Test-Path -LiteralPath $_supportGroupLib) { . $_supportGroupLib }
 # REQ-REV-DOWN-1 / REQ-REN-1 (2026-09-22): the authorised withdrawals + renames the managing tenant records
 # here and the publish job carries in the signed bundle (/api/downlink-intents).
 $_dlIntentLib = Join-Path $solutionRoot 'engine\msp\PIM-DownlinkIntents.ps1'
@@ -509,6 +511,7 @@ $_writeGuardLib = Join-Path $solutionRoot 'engine\_shared\PIM-ManagerWriteGuards
 if ($PSVersionTable.PSVersion -ge [version]'7.2') { . (Join-Path $solutionRoot 'engine\_shared\vendor\support-query\SupportQuery.ps1') }
 . (Join-Path $solutionRoot 'engine\_shared\PIM-SupportChangeEngine.ps1')   # point 6: what the web app hands to the engine (the evidence key, the SUPPORT-CHANGE line)
 . (Join-Path $PSScriptRoot '_approvers.ps1')  # CODE REVIEW 2 (owner decision 58): who may APPROVE an offboarding / account delete / bulk revoke -- Test-PimApprovalApproverAllowed; a missing file stops the Manager (fail closed)
+. (Join-Path $PSScriptRoot '_savewaits.ps1')  # WAIT-WHOLE-SAVE-1: a save that needs a second person applies nothing until the yes
 
 # Alert FEED + recorded-send proof (engine/_shared/PIM-AlertFeed.ps1, REQUIREMENTS
 # §26c / §28 [H2] + the [M5] residual). The PUSH side of the dashboard: every fired
@@ -2423,6 +2426,7 @@ function Get-PimManagerDelegatedContext {
     $deps = @(); try { $deps = @((Read-PimRows -BaseName 'PIM-Definitions-Departments' -NoScope).rows) } catch { $out.reason = 'departments unreadable (fail closed)'; return $out }
     # review round 1: on a hosted Manager the departments are read as THIS caller's view -- a department names the caller as its
     # owner only when one of its owner names is bound to the caller's object id (PIM-DeptOwnerBind.ps1); the local console keeps names
+    if (Test-PimManagerCallerNameMoved -Identity $out.identity) { $out.reason = 'the owner with this sign-in name was another account (fail closed)'; return $out }
     if ($script:PimHosted) {
         if (-not (Get-Command ConvertTo-PimDobCallerDepartmentRows -ErrorAction SilentlyContinue)) { $out.reason = 'department owner links not loaded (fail closed)'; return $out }
         $deps = @(ConvertTo-PimDobCallerDepartmentRows -Rows $deps -CallerIndex (Get-PimManagerCallerDepartmentOwnerIndex -Index (Get-PimDobOwnerIndexFromRows -Rows $deps)))
@@ -2857,6 +2861,49 @@ function Get-PimManagerSettingCs {
     return $cs
 }
 
+function Write-PimManagerFailedSave {
+    # The line in the audit log of a save that failed. NEVER throws: the answer to the person says why the save failed, not why this line did.
+    param([Parameter(Mandatory)][string]$Action, [Parameter(Mandatory)][string]$Target, [object]$After = $null)
+    try { Write-PimManagerAuditEvent -Action $Action -Target $Target -After $After -Result 'error' } catch { Write-Warning "  [audit] '$Action' for $Target failed, and that was not written to the audit log: $($_.Exception.Message)" }
+}
+
+function Set-PimManagerLeaverFirstTime {
+    # LEAVER-FIRST-TIME-AUTO-1: store the choice (ask | auto) and write the audit with before and after. The caller has checked the SuperAdmin. THROWS = not saved.
+    param([Parameter(Mandatory)][ValidateSet('ask', 'auto')][string]$Choice, [Parameter(Mandatory)][string]$By, [string]$ApprovedBy = '', [string]$Reason = '', [string]$ReleaseId = '')
+    # GUARD-CHANGE-SECOND-1: 'auto' needs the second person where a release does (-ApprovedBy = who that was); back to 'ask' never does
+    if ($Choice -eq 'auto' -and -not $ApprovedBy -and (Get-PimLeaverFirstTimeState).choice -ne 'auto' -and (Test-PimGuardReleaseSecondPersonOn)) { throw 'SECOND-PERSON -- a second SuperAdmin must approve this. Nothing was changed.' }
+    $name = Get-PimLeaverFirstTimeSettingName
+    $was = Get-PimGuardStoreText -Name $name   # throws when the store does not answer
+    $before = $null; if ("$was".Trim()) { try { $before = "$was" | ConvertFrom-Json } catch { $before = [ordered]@{ notReadable = "$was" } } }
+    $val = [ordered]@{ choice = $Choice; by = $By; atUtc = [datetime]::UtcNow.ToString('o') }
+    Set-PimManagerSettingObject -Name $name -Value $val
+    $after = [ordered]@{}; foreach ($k in $val.Keys) { $after[$k] = $val[$k] }
+    if ($ApprovedBy) { $after['approvedBy'] = $ApprovedBy }; if ($Reason) { $after['reason'] = $Reason }; if ($ReleaseId) { $after['releaseId'] = $ReleaseId }
+    Write-PimManagerAuditEvent -Action 'settings.guard-leaver-first-time' -Target $name -Before $before -After $after -Result 'ok'
+}
+function Add-PimManagerGuardChangeRequest {
+    <# GUARD-CHANGE-SECOND-1: store the request in the list of the releases, where the second SuperAdmin approves it. Audited. Returns @{ status; body } for the answer. #>
+    param([Parameter(Mandatory)][string]$GuardId, [Parameter(Mandatory)][string]$Kind, [Parameter(Mandatory)][object]$From, [Parameter(Mandatory)][object]$To, [switch]$Reset, [Parameter(Mandatory)][string]$By, [string]$Role = '', [string]$Reason = '')
+    $now = [datetime]::UtcNow
+    try {
+        $text = Get-PimGuardStoreText -Name 'GuardReleases'; $all = @(ConvertFrom-PimGuardReleaseText -Text $text)
+        $rec = New-PimGuardChangeRequest -GuardId $GuardId -Kind $Kind -From $From -To $To -Reset:$Reset -By $By -Role $Role -Reason $Reason -NowUtc $now
+        Add-PimManagerAskerId -Record $rec
+        $open = @($all | Where-Object { (Test-PimGuardChange -Release $_) -and "$($_.guardId)" -eq $rec.guardId -and "$($_.change.kind)" -ceq $Kind -and (Get-PimGuardReleaseState -Release $_ -NowUtc $now) -eq 'pending' })
+        if ($open.Count) {
+            $no = "$($open[0].createdBy) already asked to change $(Get-PimGuardChangeText -Release $open[0]). Approve or revoke that under Releases on this page first. Nothing was changed."
+            Write-PimManagerAuditEvent -Action 'guard.release.request' -Target $rec.guardId -After ([ordered]@{ change = $rec.change; why = $no }) -Result 'refused'
+            return @{ status = 409; body = @{ ok = $false; error = $no } }
+        }
+        if ([int](Save-PimGuardReleases -Releases (@($all) + @($rec)) -NowUtc $now -ExpectedText $text -Cas) -ne 1) { return @{ status = 409; body = @{ ok = $false; error = 'The guard releases changed while you were saving. Nothing was changed. Reload the Guards page and try again.' } } }
+    } catch {
+        $why = "$($_.Exception.Message)"
+        Write-PimManagerFailedSave -Action 'guard.release.request' -Target $GuardId -After ([ordered]@{ change = [ordered]@{ kind = $Kind; from = $From; to = $To }; error = $why })
+        return @{ status = 500; body = @{ ok = $false; error = "Nothing was changed: $why" } }
+    }
+    Write-PimManagerAuditEvent -Action (Get-PimGuardReleaseAuditAction -Release $rec) -Target $rec.guardId -After $rec -Result 'ok'
+    return @{ status = 200; body = [ordered]@{ ok = $true; pending = $true; release = $rec; note = "Nothing is changed yet: a second SuperAdmin must approve it under Releases on this page. Asked: $(Get-PimGuardChangeText -Release $rec).$(if ($Reason) { " $Reason" })" } }
+}
 function Get-PimManagerSettingObject {
     # Shared read for both stores: pull one pim.Settings value and normalize it to
     # an object. A value can come back as a JSON string or already parsed depending
@@ -3223,6 +3270,12 @@ function Get-PimManagerGuardAskBody {
         error = ((@($Asks | ForEach-Object { "$($_.text)" }) -join ' ') + ' ' + "$($Verdict.error)")
     }
 }
+function Add-PimManagerAskerId {
+    <# The object id of the person who asks now goes on the record of a guard, so that the second yes can look up the same person. #>
+    param([Parameter(Mandatory)][object]$Record)
+    $id = $(if ($script:PimHosted) { "$script:CurrentRequestOid" } else { "$((Get-PimManagerLocalAccessKey).oid)" })
+    $Record | Add-Member -NotePropertyName askedByOid -NotePropertyValue "$id".Trim().ToLowerInvariant() -Force
+}
 function Save-PimManagerGuardApprovals {
     <#
       Record the approvals a commit carried (after the server verified them): one record per ask. The commit removal
@@ -3240,6 +3293,7 @@ function Save-PimManagerGuardApprovals {
         New-PimGuardApproval -GuardId "$($a.guardId)" -Scope "$($a.scope)" -ItemIds @($a.items) -Labels @($a.labels) -ListHash "$($a.listHash)" -Reason $Reason -By $By -Role $Role `
             -Base $Base -CommitId $CommitId -Consumed:$isCommit -SecondPerson ($second -and -not $isCommit) -ObjectIds $oids
     })
+    foreach ($r in $recs) { Add-PimManagerAskerId -Record $r }
     [void](Add-PimGuardApproval -Approvals $recs)
     return $recs
 }
@@ -4192,12 +4246,13 @@ function Get-PimCell { param($Row, [string]$Col)
 function Get-PimDelegatedOwnedScope {
     param([string]$Identity)
     if (-not "$Identity".Trim()) { return $null }
+    if (Test-PimManagerCallerNameMoved -Identity $Identity) { return $null }   # TYPED-OWNER-1: the owner with this name was another account
     if ($script:PimDelegScopeFor -eq $Identity -and $script:PimDelegScope) { return $script:PimDelegScope }
     $idLc = $Identity.ToLowerInvariant(); $tags = @{}; $names = @{}
     # Department -> owner UPNs, so ownership inherited via a group's Department resolves the
     # same way the engine does (Owners/SponsorUpn direct, else the dept contact).
     $deptOwners = @{}
-    foreach ($dr in @((Read-PimRows -BaseName 'PIM-Definitions-Departments' -NoScope).rows)) {
+    foreach ($dr in @(Sort-PimDepartmentLines -Rows @((Read-PimRows -BaseName 'PIM-Definitions-Departments' -NoScope).rows))) {
         $dn = (Get-PimCell $dr 'Department'); if (-not $dn) { $dn = (Get-PimCell $dr 'DepartmentName') }
         $do = (Get-PimCell $dr 'Owners'); if (-not $do) { $do = (Get-PimCell $dr 'ManagerEmail') }
         if ($dn) { $deptOwners[$dn.ToLowerInvariant()] = @($do -split '[|;,]' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ }) }
@@ -4758,6 +4813,8 @@ function Get-PimManagerEntityRowsBulk {
     foreach ($e in @($Entities)) { $out["$e"] = @(); $json["$e"] = New-Object System.Collections.Generic.List[string]; $p["e$i"] = "$e"; $names.Add("@e$i"); $i++ }
     if (-not $names.Count) { return $out }
     $raw = Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql ("SELECT Entity, DataJson FROM pim.Rows WHERE Entity IN (" + ($names -join ', ') + ") ORDER BY Entity, [Key]") -Parameters $p
+    # ONE-SAVE-1: a list of the save that is being checked is read as it will be saved (like Get-PimSqlRows)
+    if ($script:PimRowsOfThisSave -is [hashtable]) { $raw = @(@($raw) | Where-Object { $_ -and -not $script:PimRowsOfThisSave.ContainsKey("$($_.Entity)") }) + @(foreach ($e in @($Entities)) { if ($script:PimRowsOfThisSave.ContainsKey("$e")) { $script:PimRowsOfThisSave["$e"] } }) }
     foreach ($x in @($raw)) {
         if ($null -eq $x) { continue }
         $j = "$($x.DataJson)".Trim(); $e = "$($x.Entity)"
@@ -5710,7 +5767,7 @@ function Add-PimManagerCommittedAction {
     param([Parameter(Mandatory)][string]$Entity, [Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][object]$Payload, [string]$By = '', [string]$Justification = '')
     $cs = Get-PimManagerStoreCs
     if (-not $cs -or -not (Get-Command Add-PimSqlQueueChange -ErrorAction SilentlyContinue) -or -not (Get-Command New-PimChange -ErrorAction SilentlyContinue)) {
-        throw 'the change queue is not available in this Manager -- nothing was recorded'
+        $noQueue = [System.Exception]::new('the change queue is not available in this Manager -- nothing was recorded'); $noQueue.Data['PimNothingQueued'] = $true; throw $noQueue
     }
     $ch = New-PimChange -Entity $Entity -Key $Key -Op 'Update' -Payload $Payload -By $By -Kind 'Action' -Origin 'Authorised' -Justification $Justification
     Add-PimSqlQueueChange -ConnectionString $cs -Change $ch
@@ -5721,7 +5778,7 @@ function Add-PimManagerCommittedAction {
         $why = "$($_.Exception.Message)"
         $gone = $false
         try { $d = @(Set-PimSqlQueueDiscarded -ConnectionString $cs -Ids @("$($ch.id)") -By $(if ("$By".Trim()) { $By } else { 'manager' }) -Reason "not committed: $why"); $gone = [bool](@($d | Where-Object { $_.discarded }).Count) } catch { $gone = $false }
-        if ($gone) { throw "the action could not be committed ($why) -- it was withdrawn, nothing was recorded" }
+        if ($gone) { $undone = [System.Exception]::new("the action could not be committed ($why) -- it was withdrawn, nothing was recorded"); $undone.Data['PimNothingQueued'] = $true; throw $undone }
         throw "the action was queued as $($ch.id) but could NOT be committed ($why) and could not be withdrawn -- discard it on the Queue before trying again"
     }
     $eng = $null
@@ -5776,6 +5833,8 @@ function Send-PimManagerWake {
 
 function Start-PimManagerTickNow {
     param([string]$Reason = 'manager', [datetime]$NowUtc = [datetime]::UtcNow)
+    # ONE-SAVE-1: never while the lists of one save are not all done; Invoke-PimManagerCommitTogether starts it once afterwards
+    if ($script:PimCommitTogether) { $script:PimCommitTogether.wake = "$Reason"; return [pscustomobject]@{ started = $false; queued = $true; reason = 'after-the-save'; detail = 'the engine starts when everything is saved' } }
     $now = $NowUtc.ToUniversalTime()
     $nextCron = 'the next scheduled start (within about 5 minutes)'
     # WAKE-1 (3.1.26): with the wake queue configured, ONE message on it (a job NAME only) -- the event-triggered wake job
@@ -6031,11 +6090,19 @@ function Invoke-PimManagerSafeCommit {
         [switch]$RetiredGroupGateDone,
         # framework §12.11f item 2 / PIM 100.144a: the maker/checker approval behind -Approver, so its signature rides along.
         [string]$ApprovalId = '',
+        # WAIT-WHOLE-SAVE-1: what this save waited for ($null = nothing). Its yes is used up in the transaction of the save.
+        [AllowNull()][hashtable]$SaveWait = $null,
+        # ONE-YES-ONE-CHANGE-1: the ids of the other approvals this save goes by, used up in that same transaction
+        [AllowNull()][AllowEmptyCollection()][string[]]$UsesApprovals = @(),
         # STOP-MANAGING-1: the lines that are let go in the SAME transaction (Invoke-PimStopManagingTx), each list with its rows as
         # they are now (a copy of it is kept as well).
         [AllowEmptyCollection()][object[]]$StopManaging = @(),
         # its line for the audit log (Action, Target, After), written in that transaction too: no line = nothing is saved
-        [AllowNull()][hashtable]$StopManagingAudit = $null
+        [AllowNull()][hashtable]$StopManagingAudit = $null,
+        # a setting that is written in that same transaction (Set-PimSqlSetting -AsStatement): the list and the setting, both or none
+        [AllowNull()][hashtable]$AlsoSetting = $null,
+        # TYPED-OWNER-1: the accounts of the owners that are new in this list (address -> object id), written in that same transaction
+        [AllowNull()][hashtable]$OwnersFound = $null
     )
     # §91.23 BACKSTOP: every commit path (grid, departments, workloads, conformance) lands here -- a row the managing tenant
     # sent (Owner=MSP) is never changed or removed by a managed tenant's Manager, whichever page asked.
@@ -6083,7 +6150,19 @@ function Invoke-PimManagerSafeCommit {
         $__letGo = @(@($StopManaging) | Where-Object { $_ -and @($_.keys).Count })
         foreach ($__l in @($__letGo | Where-Object { $_.takeOut })) { Save-PimSqlBackupSnapshot -ConnectionString $script:PimSqlCs -Snapshot (New-PimCommitSnapshot -Entity $__l.entity -Base $__l.entity -Rows @($__l.before) -Header @(@((Get-PimCsvSpec -BaseName $__l.entity).defaultHeader) | Where-Object { $_ }) -By "$who" -Reason 'stop managing') | Out-Null }
         $__goLine = if ($StopManagingAudit) { Write-PimManagerAuditEvent @StopManagingAudit -Result 'ok' -CorrelationId $commitId -AsStatement } else { $null }
-        $__also = if ($__letGo.Count -or $__goLine) { { param($Connection, $Transaction) Invoke-PimStopManagingTx -Connection $Connection -Transaction $Transaction -Lists $__letGo -Audit $__goLine } } else { $null }
+        $__owners = New-PimManagerOwnerRecordStep -Found $OwnersFound
+        $__yes = if (-not $script:PimCommitTogether) { New-PimManagerSaveWaitStep -Wait $SaveWait -Also $UsesApprovals }   # more lists together use it once, after the last list
+        $__also = if ($__letGo.Count -or $__goLine -or $AlsoSetting -or $__owners -or $__yes) { {
+                param($Connection, $Transaction)
+                if ($__letGo.Count -or $__goLine) { Invoke-PimStopManagingTx -Connection $Connection -Transaction $Transaction -Lists $__letGo -Audit $__goLine }
+                if ($AlsoSetting) {
+                    $__sc = $Connection.CreateCommand(); $__sc.Transaction = $Transaction; $__sc.CommandText = $AlsoSetting.sql
+                    foreach ($__p in $AlsoSetting.parameters.Keys) { [void]$__sc.Parameters.AddWithValue("@$__p", $(if ($null -eq $AlsoSetting.parameters[$__p]) { [DBNull]::Value } else { $AlsoSetting.parameters[$__p] })) }
+                    [void]$__sc.ExecuteNonQuery()
+                }
+                if ($__owners) { Invoke-PimManagerOwnerRecordTx -Connection $Connection -Transaction $Transaction -Step $__owners }
+                if ($__yes) { Invoke-PimManagerSaveWaitUsedTx -Connection $Connection -Transaction $Transaction -Step $__yes }
+            } } else { $null }
         $apply   = { Set-PimSqlEntityRowsTransactional -ConnectionString $script:PimSqlCs -Entity $Base -Base $Base -Rows $NewRows -AllowEmpty -AlsoInTransaction $__also -SeenRows @($Current.rows) }
         $prune   = { [void](Invoke-PimSqlBackupRetention -ConnectionString $script:PimSqlCs -Entity $Base -Keep $script:PimBackupKeep) }
     }
@@ -6113,12 +6192,20 @@ function Invoke-PimManagerSafeCommit {
     $__sw = [System.Diagnostics.Stopwatch]::StartNew()
     $__prevCtx = if ($__jctx) { Set-PimCommitJournalContext -Context $__jctx } else { $null }
     try {
-        $txResult = Invoke-PimCommitTransaction -Snapshot $snapshot -ApplyScript $apply -SaveSnapshotScript $save -PruneScript $prune
+        $txResult = if ($script:PimCommitTogether) { Step-PimManagerCommitTogether -Part @{ base = $Base; rows = @($NewRows); seen = @($Current.rows); letGo = @($__letGo); goLine = $__goLine; owners = $__owners; uses = @($UsesApprovals); ctx = $__jctx; snapshot = $snapshot; wrote = $null; result = $null } }   # ONE-SAVE-1
+                    else { Invoke-PimCommitTransaction -Snapshot $snapshot -ApplyScript $apply -SaveSnapshotScript $save -PruneScript $prune }
     } finally {
         if ($__jctx) { [void](Set-PimCommitJournalContext -Context $__prevCtx) }
     }
     $__sw.Stop()
     if ($txResult) { $txResult | Add-Member -NotePropertyName commitId -NotePropertyValue $commitId -Force }
+    if ($__owners) { Complete-PimManagerOwnerRecord -Found $__owners.found }
+    if (-not $script:PimCommitTogether) {   # more lists together are read back once, after their one transaction
+        $__notThere = Get-PimManagerSaveNotThere -Id $commitId
+        if ($__notThere) { Complete-PimManagerSaveWait -Wait $SaveWait -Result 'unknown' }
+        Complete-PimManagerUsedApprovals -Step $__yes -Result $(if ($__notThere) { 'unknown' } else { 'ok' })
+        if ($__notThere) { $__x = [System.Exception]::new($__notThere); $__x.Data['PimCommitUnknown'] = $true; throw $__x }
+    }
     # §88: record WHICH keys this commit changed, for the watcher. Never fails the commit (it has landed).
     try {
         if ($txResult -and $txResult.ok -and (Get-Command Add-PimCommitWatchRecord -ErrorAction SilentlyContinue) -and "$($script:PimSqlCs)".Trim()) {
@@ -6137,6 +6224,7 @@ function Invoke-PimManagerSafeCommit {
         if ($txResult -and $txResult.PSObject.Properties['commands']) { $__w += "; $($txResult.commands) statement(s) in $($txResult.batches) batch(es), $($txResult.roundTrips) driver round trip(s)" }
         Write-Host ("  [commit] {0}: backup + transactional apply + retention {1} ms ({2})" -f $Base, $__sw.ElapsedMilliseconds, $__w) -ForegroundColor DarkGray
     } catch { }
+    Write-PimManagerOwnerChange -Diff $__diff -Base $Base -CommitId $commitId -Source $Source
     # On a MASTER, a committed change to what the publisher ships requests a publish (Request-PimManagerPublishAfterCommit).
     # Here, not at each caller, so every commit path (grid, departments, conformance deploy) is covered. A commit that
     # changed nothing requests nothing (the order-independent row hash). Never fails the commit, which has already landed.
@@ -6191,7 +6279,9 @@ function Get-PimManagerRestoreNamesAsk {
     <#
       PURE. RESTORE-NAMES-1: what putting back an older copy does to single lines, as one ask for the same box as the removal check
       (Get-PimManagerCommitGuardAsks): the lines that are newer than the copy and go, in every list; and in a list that gives access
-      also who gets a right again. Nothing to name = nothing is returned. -GoingIsAsked: the removal check names the lines that go.
+      also who gets a right again. RESTORE-NAMES-2: a line that was changed since the copy is named on every list; an owner, approver or
+      sponsor with the value of now and the value it gets back. Nothing to name = nothing is returned. -GoingIsAsked: the removal check
+      names the lines that go.
     #>
     param([Parameter(Mandatory)][string]$Base, [string]$Id = '', [Parameter(Mandatory)][object]$Diff, [switch]$GoingIsAsked)
     $ids = New-Object System.Collections.Generic.List[string]; $labels = New-Object System.Collections.Generic.List[string]
@@ -6200,7 +6290,16 @@ function Get-PimManagerRestoreNamesAsk {
     if (-not $GoingIsAsked) { foreach ($r in @($Diff.removes)) { if ($null -ne $r) { & $add 'goes' $r } } }
     if ($Base -like 'PIM-Assignments-*' -or $Base -in @('Account-Definitions-Admins', 'PIM-Definitions-Departments')) {
         foreach ($r in @($Diff.adds)) { if ($null -ne $r -and (Get-PimManagerGuardRowFlag -Row $r) -ne 'remove') { & $add 'comes back' $r } }
-        foreach ($c in @($Diff.modifies)) { if ($null -ne $c) { & $add 'is again as it was' $c.after } }
+    }
+    $val = { param($row, [string]$n) if ($row -is [System.Collections.IDictionary]) { "$($row[$n])".Trim() } else { "$($row.PSObject.Properties[$n].Value)".Trim() } }
+    foreach ($c in @($Diff.modifies)) {
+        if ($null -eq $c) { continue }
+        & $add 'is again as it was' $c.after
+        $cols = @($c.diffCols | Where-Object { $_ })
+        $who = @($cols | Where-Object { $_ -match 'Owner|Approver|Sponsor' -and $_ -notmatch 'Notes' } | ForEach-Object { $o = & $val $c.before $_; $n = & $val $c.after $_; "$_ is now '$(if ($o) { $o } else { 'nobody' })' and becomes '$(if ($n) { $n } else { 'nobody' })'" })
+        if ($who.Count) { $labels[$labels.Count - 1] += " -- $($who -join '; ')" }
+        # a yes counts for these values only: a line that somebody changes again after the question is asked again
+        $ids[$ids.Count - 1] += '|' + (Get-PimGuardListHash -GuardId 'restore-line' -Scope 'values' -ItemIds @($cols | ForEach-Object { "$_=$(& $val $c.before $_)=>$(& $val $c.after $_)" }))
     }
     if (-not $ids.Count) { return }
     $scope = "$Base (older copy)"
@@ -6305,12 +6404,17 @@ function Invoke-PimManagerBackupRestore {
         $restoreCommitId = [guid]::NewGuid().ToString('N')
         $rWho = if ("$who".Trim()) { "$who" } else { 'unknown' }
         $prevCtx = $null; $rCtx = $null
+        $restoreYes = New-PimManagerSaveWaitStep -Also @("$($second.approvalId)")   # ONE-YES-ONE-CHANGE-1: used up in the transaction of the restore
+        $restoreAlso = if ($restoreYes) { { param($Connection, $Transaction) Invoke-PimManagerSaveWaitUsedTx -Connection $Connection -Transaction $Transaction -Step $restoreYes } } else { $null }
         if (Get-Command New-PimCommitJournalContext -ErrorAction SilentlyContinue) { $rCtx = New-PimCommitJournalContext -CommitId $restoreCommitId -Source 'restore' -InitiatedBy $rWho -Signatures @(Get-PimManagerCommitSignatures -Committer $rWho); $prevCtx = Set-PimCommitJournalContext -Context $rCtx }
         try {
-            [void](Set-PimSqlEntityRowsTransactional -ConnectionString $script:PimSqlCs -Entity $plan.entity -Base $plan.base -Rows @($plan.rows) -AllowEmpty -SeenRows @($curRows))
+            [void](Set-PimSqlEntityRowsTransactional -ConnectionString $script:PimSqlCs -Entity $plan.entity -Base $plan.base -Rows @($plan.rows) -AllowEmpty -SeenRows @($curRows) -AlsoInTransaction $restoreAlso)
         } finally { if ($rCtx) { [void](Set-PimCommitJournalContext -Context $prevCtx) } }
+        $notThere = Get-PimManagerSaveNotThere -Id $restoreCommitId
+        Complete-PimManagerUsedApprovals -Step $restoreYes -Result $(if ($notThere) { 'unknown' } else { 'ok' })
+        if ($notThere) { Write-PimManagerSaveUnknown -Target "$($plan.entity)" -Id $restoreCommitId -Why $notThere; throw $notThere }
     }
-    if ("$($second.approvalId)") { try { [void](Set-PimApprovalRequestExecuted -Id "$($second.approvalId)") } catch { Write-Warning "  [maker/checker] the approval $($second.approvalId) that authorised this restore was NOT marked executed: $($_.Exception.Message)" } }
+    try { Write-PimManagerOwnerChange -Diff (Compare-PimRowSets -Before @($curRows) -After @($plan.rows) -Base $plan.base) -Base $plan.base -CommitId $restoreCommitId -Source 'restore' } catch { Write-Warning "  [restore] changes of owners were not written to the audit history: $($_.Exception.Message)" }
     # PIM 100.119: the SuperAdmin's approval of what the restore took out -- who, when, why and exactly which rows.
     if (@($restoreAsks).Count -and $restoreVerdict -and $restoreVerdict.ok) {
         try {
@@ -6477,6 +6581,11 @@ function Get-PimManagerOldUpdaters {
         $keeps = $(if ($u.PSObject.Properties['keeps']) { "$($u.keeps)" } else { 'the next check of the database looks first whether something still needs them' })
         [pscustomobject]@{ name = "$($u.name)"; now = "$($u.now)"; text = "$($u.text)"; keeps = $keeps; asked = [bool]($mine -and "$($yes.state)" -ceq 'asked'); answer = $(if ($mine -and "$($yes.state)" -ceq 'refused') { "$($yes.text)" } else { '' }) }
     }) }
+}
+
+function Get-PimManagerDatabaseLookNotice {
+    <# DATABASE-LOOK-1: the line about something in PIM Manager's own database that it did not make, for Health and beside the result of the update. $null = nothing. THROWS when it cannot be read. #>
+    return (Get-PimSqlDatabaseLookNotice -Value (Get-PimManagerSetting -Name (Get-PimSqlDatabaseLookName)))
 }
 
 function Test-PimGroupAdoptPinStored {
@@ -7010,7 +7119,7 @@ function Get-PimManagerDepartmentOwnersGetReader {
 
 function Invoke-PimManagerDepartmentOwnerReaders {
     <#
-      PIM 100.24 DEPT-OWNER-ACCESS -- the server half, applied by EVERY department save route (Access > Departments &
+      PIM 100.24 DEPT-OWNER-ACCESS -- the server half, applied by EVERY department save route (Reviews & controls > Departments &
       owners, Get Started, the Entra import and the CSV import), so an import or an API call grants the same as the page.
         -Body: the request body. grantReaderToOwners (bool) -- absent = the DepartmentOwnersGetReader setting (default ON);
                readerOwners (array) -- the page's per-owner ticks: exactly these owners (they must be owners after the save).
@@ -7318,7 +7427,7 @@ function Get-PimManagerDepartmentOwnerIndex {
     if ($script:PimMgrDeptOwners -is [hashtable] -and $script:PimMgrDeptOwnersAt -and ((Get-Date) - $script:PimMgrDeptOwnersAt).TotalSeconds -lt 60) { return $script:PimMgrDeptOwners }
     $h = @{}
     try {
-        foreach ($r in @((Read-PimRows -BaseName 'PIM-Definitions-Departments' -NoScope).rows)) {
+        foreach ($r in @(Sort-PimDepartmentLines -Rows @((Read-PimRows -BaseName 'PIM-Definitions-Departments' -NoScope).rows))) {
             $n = ''; foreach ($k in @('Department', 'DepartmentName', 'Name')) { $v = "$(Get-PimCell $r $k)".Trim(); if ($v) { $n = $v; break } }
             if (-not $n) { continue }
             $own = ''; foreach ($k in @('Owners', 'DeptOwner', 'DepartmentOwner', 'ManagerEmail')) { $v = "$(Get-PimCell $r $k)".Trim(); if ($v) { $own = $v; break } }
@@ -7330,6 +7439,15 @@ function Get-PimManagerDepartmentOwnerIndex {
     return $h
 }
 function Reset-PimManagerDepartmentOwnerIndex { $script:PimMgrDeptOwners = $null }
+
+function Test-PimManagerCallerNameMoved {
+    # TYPED-OWNER-1: was this caller's sign-in name chosen as owner when it was ANOTHER account? Then it owns nothing by that name.
+    # A record that can't be read counts as yes. The local console has no account id and keeps the name.
+    param([string]$Identity)
+    if (-not $script:PimHosted -or -not "$Identity".Trim()) { return $false }
+    $rec = Read-PimOwnerRecord; if (-not $rec.ok) { return $true }
+    return ((Get-PimOwnerVerdict -Address $Identity -Id "$script:CurrentRequestOid" -Map $rec.map -TenantId "$(Get-PimManagerInstallTenantId)") -eq 'other')
+}
 
 function Get-PimManagerCallerDepartmentOwnerIndex {
     <#
@@ -7354,6 +7472,10 @@ function Get-PimManagerCallerDepartmentOwnerIndex {
     $tid = "$script:CurrentRequestTid".Trim().ToLowerInvariant()
     $inst = "$(Get-PimManagerInstallTenantId)".Trim().ToLowerInvariant()
     if (-not $inst -or $tid -ne $inst) { $tid = '' }   # another tenant's sign-in owns nothing here
+    # TYPED-OWNER-1: a name that was chosen as another account than this caller's names nobody here; a record that can't be read = nobody
+    $rec = Read-PimOwnerRecord; $view = @{}
+    foreach ($k in @($Index.Keys)) { $view[$k] = $(if ($rec.ok) { @(Split-PimOwnerAddresses "$($Index[$k])" | Where-Object { (Get-PimOwnerVerdict -Address $_ -Id "$script:CurrentRequestOid" -Map $rec.map -TenantId $inst) -ne 'other' }) -join '|' } else { '' }) }
+    $Index = $view
     return (Get-PimDobCallerIndex -DepartmentOwners $Index -Binding $binding -Identity $who -ObjectId "$script:CurrentRequestOid" -TenantId $tid -Hosted $true)
 }
 
@@ -7497,6 +7619,34 @@ function Resolve-PimManagerOwnerTarget {
     return $out
 }
 
+function Get-PimManagerOffboardWaiting {
+    <#
+      Is one of these people being switched off: asked for or approved, and not carried out yet? Nobody who is no administrator moves an end then.
+      A yes counts only as long as it can be used (Test-PimApprovalApprovedFor); one without a readable time still counts.
+      -Administrator: an administrator of the whole installation asks, so the text says where to change the day.
+      Returns @{ known; name; text }: known = $false = it could not be read; name = the first person who is, '' = nobody.
+    #>
+    param([AllowEmptyCollection()][object[]]$Rows = @(), [switch]$Administrator)
+    $out = @{ known = $true; name = ''; text = '' }
+    $say = { param($n, $who) $out.name = $n; $out.text = "$n is being switched off, $who. The last day can't be moved now, and nothing was changed. If this person must stay, $(if ($Administrator) { 'change the auto-disable date on the page Accounts & TAP' } else { 'ask a PIM administrator' })." }
+    try {
+        $ttl = Get-PimApprovalRequestTtlHours
+        $usedUp = { param($ask) $at = ConvertTo-PimGateUtc -Value $ask.decidedUtc; "$($ask.status)" -eq 'Approved' -and $null -ne $at -and ([datetime]::UtcNow - $at).TotalHours -ge $ttl }
+        $asks = @(Get-PimApprovalRequests | Where-Object { "$($_.status)" -in 'Pending', 'Approved' -and "$($_.action)" -in 'offboard', 'disable', 'admin-delete' -and -not "$($_.executedUtc)".Trim() -and -not ("$($_.status)" -eq 'Pending' -and (Test-PimApprovalRequestExpired -Request $_)) -and -not (& $usedUp $_) })
+        $waits = @(Get-PimSqlQueue -ConnectionString (Get-PimManagerStoreCs) -Status '' -ExcludeStatus 'applied', 'discarded' -Kind DesiredState)
+        foreach ($r in @($Rows | Where-Object { $_ })) {
+            $names = @("$($r.UserPrincipalName)".Trim(), "$($r.UserName)".Trim() | Where-Object { $_ }); if (-not $names.Count) { continue }
+            $ask = @($asks | Where-Object { @(@("$($_.target)".Trim()) + @($_.detail.admins | ForEach-Object { "$_".Trim() }) | Where-Object { $names -contains $_ }).Count } | Sort-Object { "$($_.status)" -ne 'Approved' })[0]
+            $wait = @($waits | Where-Object { ($names -contains "$($_.key)" -or $names -contains "$($_.payload.UserPrincipalName)".Trim()) -and (Test-PimQueueOffboards -Change $_ -Row $r) } | Sort-Object { -not "$($_.committedBy)".Trim() })[0]
+            if ($wait -and "$($wait.committedBy)".Trim()) { & $say $names[0] "approved by $($wait.committedBy)"; return $out }
+            if ($ask -and "$($ask.status)" -eq 'Approved') { & $say $names[0] "approved by $($ask.approver)"; return $out }
+            if ($wait) { & $say $names[0] "asked for by $($wait.by)"; return $out }
+            if ($ask) { & $say $names[0] "asked for by $($ask.requestor), and it waits for a yes"; return $out }
+        }
+    } catch { $out.known = $false; $out.text = "It could not be checked whether somebody is being switched off, so no last day was moved. Nothing was changed. Try again in a few minutes. ($($_.Exception.Message))" }
+    return $out
+}
+
 function Get-PimAdminTapRecipientPlan {
     # 71.19: the full answer (recipients + source + why), so the screen can say WHERE it goes and WHY it does not.
     param([Parameter(Mandatory)][object]$Row)
@@ -7525,6 +7675,18 @@ function Test-PimManagerAdminIsExistingAccount {
     if (Test-Path -LiteralPath 'Function:\Test-PimAdminIsExistingAccount') { return [bool](Test-PimAdminIsExistingAccount -Row $Row) }
     $v = if ($Row -is [System.Collections.IDictionary]) { "$($Row['AdminType'])" } elseif ($Row.PSObject.Properties['AdminType']) { "$($Row.AdminType)" } else { '' }
     return ($v.Trim() -match '^(?i)existing|^office-user$')
+}
+function Get-PimManagerImportEmergencyHint {
+    <# EMERGENCY-UNNAMED-1: what the page says when an account is imported that looks like an emergency account, while none is named. It only offers; nothing is named here. #>
+    param([Parameter(Mandatory)][string]$Upn, [string]$ObjectId = '', [string]$DisplayName = '', [AllowNull()][object[]]$Active = @())
+    try {
+        if (-not (Get-Command Test-PimEmergencyUnnamed -ErrorAction SilentlyContinue) -or -not (Test-PimEmergencyUnnamed)) { return $null }
+        $gr = @($Active | Where-Object { $_ -and "$($_.assignmentType)" -ne 'Activated' -and "$($_.accessId)" -in '', 'member' -and -not "$($_.scheduleInfo.expiration.endDateTime)".Trim() } | ForEach-Object { "$($_.groupId)" })
+        $sg = if (Get-Command Get-PimManagerMakeEligibleStoredGaRows -ErrorAction SilentlyContinue) { Get-PimManagerMakeEligibleStoredGaRows } else { @{ ok = $false; rows = @(); principals = @{} } }
+        $h = Get-PimUnnamedImportHint -Upn $Upn -ObjectId $ObjectId -DisplayName $DisplayName -GroupIds $gr -StoredGa $sg -Paths $(if ($gr.Count -and $sg.ok -and (Get-Command Get-PimManagerUnnamedPaths -ErrorAction SilentlyContinue)) { Get-PimManagerUnnamedPaths -Groups $gr -StoredGa $sg })
+        if ($h) { $h['canName'] = [bool](Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin'); $h['who'] = 'Only a SuperAdmin can name an emergency account, on the page Emergency access. Ask a SuperAdmin to do that.' }
+        return $h
+    } catch { Write-Warning "  [manager] whether $Upn looks like an emergency account was not read: $($_.Exception.Message)"; return $null }
 }
 function Invoke-PimManagerExistingAccountLookup {
     # ADMIN-EXISTING-ACCOUNT (a): ONE exact-UPN read (Find-PimExistingAccount -> GET /users/<upn>). Never creates. Seam:
@@ -7682,6 +7844,22 @@ function Get-PimManagerReplicationHeader {
     $drop = if ($kind -eq 'admin') { @('Replicate', 'Ring', 'Target', 'ManagementMode') } else { @('Replicate', 'Ring', 'Target') }
     return @(@($Header) | Where-Object { $drop -notcontains $_ })
 }
+function Get-PimManagerPassNotes {
+    # PASS-ONLY-FOR-OURS-1: why the engine makes no first pass for a person, in its own words, and what to do instead: address -> text. It wrote that
+    # down in its last runs (pim.Settings 'AdminTapHeld', Write-PimPassHeldAudit -Show). Empty when nothing was written down or it can't be read.
+    param([datetime]$NowUtc = [datetime]::UtcNow)
+    $out = @{}
+    try { $h = Get-PimManagerSetting -Name 'AdminTapHeld'; if ($h -is [string]) { $h = $h | ConvertFrom-Json } } catch { return $out }
+    if (-not $h) { return $out }
+    $from = $NowUtc.ToUniversalTime().AddDays(-2).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+    $names = if ($h -is [System.Collections.IDictionary]) { @($h.Keys) } else { @($h.PSObject.Properties.Name) }
+    foreach ($n in $names) {
+        $v = if ($h -is [System.Collections.IDictionary]) { $h[$n] } else { $h.$n }
+        if ($v -and "$($v.show)" -eq 'True' -and "$($v.reason)" -and [string]::CompareOrdinal("$($v.day)", $from) -ge 0) { $t = "$($v.reason)"; $out["$n".ToLowerInvariant()] = $t.Substring(0, 1).ToUpperInvariant() + $t.Substring(1) + '.' }
+    }
+    return $out
+}
+
 function Get-PimAdminTapState {
     <#
       Every Entra admin row (TAP is enforced for all admins; AD-only excluded), with the LIVE state
@@ -7721,6 +7899,10 @@ function Get-PimAdminTapState {
     $tapFact = $null
     if ($liveCheck) { $tapFact = Read-PimEngineFact -Kind 'admin-tap-state' }
     $out = New-Object System.Collections.Generic.List[object]
+    # PASS-NOT-MADE-SAID-1: in the list the engine's own mail check runs ONCE for everybody (mail set up or not is the same for
+    # all). Only a list of allowed receivers makes it one check per receiver.
+    $mailKnown = @{}
+    $notes = if (Test-Path -LiteralPath 'Function:\Get-PimManagerPassNotes') { Get-PimManagerPassNotes } else { @{} }
     foreach ($r in $wanted) {
         $upn = "$($r.UserPrincipalName)".Trim()
         if (-not $upn) { continue }
@@ -7737,8 +7919,16 @@ function Get-PimAdminTapState {
         $mailChk = if ($liveCheck) { Test-PimTapMailReady -Recipient $mgr -Reason "$($__rp.reason)" }
                    # BUG-272: every Get-PimAdminTapRecipientPlan reason already ends with its own fix; appending a second
                    # phrasing of the same hint printed it twice. One reason, once.
-                   elseif (-not "$mgr".Trim()) { @{ ok = $false; reason = $(if ("$($__rp.reason)".Trim()) { "$($__rp.reason)" } else { "no recipient -- set the admin's Department and give that department Owners (Access > Departments & owners)" }) } }
-                   else { @{ ok = $true; reason = '' } }
+                   elseif (-not "$mgr".Trim()) { @{ ok = $false; reason = $(if ("$($__rp.reason)".Trim()) { "$($__rp.reason)" } else { "no recipient -- set the admin's Department and give that department Owners (Reviews & controls > Departments & owners)" }) } }
+                   else {
+                       $mailKey = if (@($global:PIM_MailAllowlist | Where-Object { "$_".Trim() }).Count) { "$mgr".ToLowerInvariant() } else { '*' }
+                       if (-not $mailKnown.ContainsKey($mailKey)) {
+                           $mailKnown[$mailKey] = Test-PimTapMailReady -Recipient $mgr -Reason "$($__rp.reason)"
+                           # the first check reads the mail settings: when they hold such a list, this answer is about this receiver only
+                           if ($mailKey -eq '*' -and @($global:PIM_MailAllowlist | Where-Object { "$_".Trim() }).Count) { $mailKnown["$mgr".ToLowerInvariant()] = $mailKnown['*']; $mailKnown.Remove('*'); $mailKey = "$mgr".ToLowerInvariant() }
+                       }
+                       $mailKnown[$mailKey]
+                   }
         $status = 'unknown'; $detail = ''; $created = ''
         if (-not $liveCheck) {
             # The LIST: no Graph at all. 'unchecked' is its own state -- it is neither 'none' nor
@@ -7773,10 +7963,12 @@ function Get-PimAdminTapState {
             status            = $status
             detail            = $detail
             createdDateTime   = $created
+            passNote          = $(if ($status -eq 'usable') { '' } else { "$($notes[$upn.ToLowerInvariant()])" })   # PASS-ONLY-FOR-OURS-1
             # Surfaced per-row so the UI can disable the button and SAY WHY, rather
             # than letting the operator press it and collect a 409 they must decode.
             mailReady         = $mailChk.ok
             mailReason        = $mailChk.reason
+            mailPlain         = "$($mailChk.plain)"   # set only when mail as a whole is not set up here: that in plain words
         })
     }
     return $out.ToArray()
@@ -8945,6 +9137,31 @@ function Set-PimEditionConfig {
     return (Get-PimEditionConfig)
 }
 
+function Get-PimManagerAdminStartsUtc {
+    # STARTS-LATER-1: the moment (UTC, ISO) at which the account of this line is made, when that is still to come; '' = now, or not readable (the engine then makes it now).
+    param([Parameter(Mandatory)][object]$Row, [datetime]$NowUtc = [datetime]::UtcNow)
+    $v = $Row.ProvisionDate; if (-not "$v".Trim()) { return '' }
+    $d = $null
+    if ($v -is [datetime]) { $d = Get-PimUtcStamp $v }
+    else {
+        try { $d = ([datetime](Resolve-PimDateExpression -Expression "$v".Trim())).ToUniversalTime() } catch { $d = $null }
+        if ($null -eq $d) { $d = Get-PimUtcStamp "$v" }
+    }
+    if ($null -eq $d -or $d -le $NowUtc.AddSeconds(60)) { return '' }
+    return $d.ToString("yyyy-MM-ddTHH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-PimManagerAccessAfterEndDate {
+    # END-DATE-TRUE-1: 'removed' | 'stays' | 'unknown' -- what the offboarding run does with the access of somebody whose end date has passed.
+    try {
+        $on = "$((Get-PimManagerAutoOffboardingState).effective)"
+        if ($on -eq 'off') { return 'stays' }
+        if ($on -ne 'on') { return 'unknown' }
+        $mode = "$(Get-PimManagerSetting -Name 'OffboardCleanupMode')".Trim()
+        return $(if (-not $mode -or $mode -match '(?i)^enforce') { 'removed' } else { 'stays' })
+    } catch { return 'unknown' }
+}
+
 function Get-PimScenarioConfig {
     # The active DEPLOYMENT SCENARIO (REQUIREMENTS §31) + its resolved runtime knobs,
     # for the Settings "Deployment scenario" card. READ-ONLY summary: the card shows
@@ -9138,6 +9355,61 @@ function Set-PimManagerInvardiaConnect {
     return @{ status = 200; body = [ordered]@{ ok = $true; connect = [bool]$Connect; detail = $detail; invardiaConnect = $after } }
 }
 
+function Get-PimManagerLicenceRequestView {
+    <#
+      PURE. PRO-WITHOUT-LICENCE-WAITS: what Settings > Licence says about the request for a licence, for THIS installation:
+      whether it asks by itself (-Automatic: the 'licence-request' job asks only on an install meant to be Pro), where the last
+      request stands, and whether a person may press "Request a licence" now (canRequest; why = the reason when not).
+      -Body = the licence body (Get-PimLicenseApiBody), -State = 'LicenceRequestState', -Ask = 'LicenceRequestAsked'.
+      Status + message only, NEVER the pull token.
+    #>
+    param([Parameter(Mandatory)][object]$Body, [bool]$Enabled, [AllowNull()][object]$State, [AllowNull()][object]$Ask, [bool]$Automatic, [datetime]$NowUtc = [datetime]::UtcNow)
+    $st = "$($State.status)"
+    $asked = [bool]((Get-Command Test-PimLicenceAskFresh -ErrorAction SilentlyContinue) -and (Test-PimLicenceAskFresh -Ask $Ask -NowUtc $NowUtc))
+    $good = $false
+    if ("$($Body['edition'])" -eq 'Pro' -and "$($Body['status'])" -eq 'Valid') { try { $good = ([datetime]"$($Body['validTo'])" -gt $NowUtc.Date.AddDays(30)) } catch { $good = $false } }
+    $why = if (-not $Body['editionKnown']) { 'The licence could not be read just now, so no licence can be requested.' }
+           elseif (-not $Enabled) { "Requesting a licence is switched off on this installation (Settings > Features > Request the licence from Invardia automatically). Switch it on first." }
+           elseif ($asked) { 'A licence was requested a moment ago and is about to be sent.' }
+           elseif ($st -eq 'Pending') { 'A request is already waiting for an answer from Invardia.' }
+           elseif ($good) { "The licence is valid until $($Body['validTo']), so there is nothing to request." }
+           else { '' }
+    $line = if ($asked) { 'requested; it is sent to Invardia within a few minutes' }
+            elseif ($st -and $st -notin 'Community', 'CommunityError' -and "$($State.message)") { "$($State.message)" }
+            elseif (-not $Enabled) { 'off: this installation does not request a licence' }
+            elseif ($good) { $(if ($Automatic) { 'nothing to request: a new licence is requested by itself when this one ends within 30 days' } else { 'nothing to request' }) }
+            elseif ($Automatic) { 'no request has been sent yet: this installation requests its licence by itself within about 30 minutes' }
+            elseif ($st -and "$($State.message)") { "$($State.message)" }
+            else { 'no licence has been requested, and this installation never requests one by itself' }
+    return [ordered]@{ enabled = $Enabled; status = $st; message = "$($State.message)"; updatedUtc = "$($State.updatedUtc)"; automatic = $Automatic; asked = $asked; canRequest = (-not $why); why = $why; line = $line }
+}
+
+function Request-PimManagerLicence {
+    <#
+      PRO-WITHOUT-LICENCE-WAITS: POST /api/license/request -- a SuperAdmin asks Invardia for a licence. The web app sends nothing
+      itself: it records the press (pim.Settings 'LicenceRequestAsked') and starts the engine's 'licence-request' job, which
+      sends exactly what it sends for a Pro installation, once. Returns @{ status; body }. Seams (tests): -GetBody ->
+      the licence body, -SetSetting { param($Name, $Value) }, -AddTrigger, -KickTick.
+    #>
+    param([string]$By = '', [scriptblock]$GetBody, [scriptblock]$SetSetting, [scriptblock]$AddTrigger, [scriptblock]$KickTick, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not $GetBody) { $GetBody = { Get-PimManagerLicenseBody } }
+    if (-not $SetSetting) { $SetSetting = { param($n, $v) Set-PimManagerSettingObject -Name $n -Value $v } }
+    if (-not $AddTrigger) { $AddTrigger = { [void](Add-PimJobTrigger -Type 'licence-request' -Scope 'All' -Reason 'a person asked for a licence' -JobName 'licence-request') } }
+    if (-not $KickTick) { $KickTick = { Start-PimManagerTickNow -Reason 'licence requested' } }
+    $b = & $GetBody
+    $lr = if ($b) { $b['licenceRequest'] } else { $null }
+    if (-not $lr -or -not $lr.canRequest) {
+        $why = if ($lr -and "$($lr.why)") { "$($lr.why)" } else { 'The licence could not be read just now, so no licence can be requested.' }
+        return @{ status = 409; body = [ordered]@{ ok = $false; error = "$why Nothing was sent."; license = $b } }
+    }
+    & $SetSetting 'LicenceRequestAsked' ([ordered]@{ by = $By; atUtc = $NowUtc.ToUniversalTime().ToString('o') })
+    # the trigger only makes it faster: the job runs every 30 minutes and finds the press by itself
+    $when = 'within about 30 minutes'
+    try { & $AddTrigger; $when = 'within a few minutes'; try { [void](& $KickTick) } catch { Write-Verbose "licence request: the engine was not started now: $($_.Exception.Message)" } }
+    catch { Write-Verbose "licence request: not queued: $($_.Exception.Message)" }
+    return @{ status = 200; body = [ordered]@{ ok = $true; detail = "The request is sent to Invardia $when. This page shows the answer."; license = (& $GetBody) } }
+}
+
 function Get-PimManagerLicenseBody {
     # REQ-Y. The GET /api/license body (Get-PimLicenseApiBody, engine/_shared/PIM-License.ps1) for this environment: its
     # tenant ($global:PIM_TenantId) and store server fill the register command. Never throws: a failure is a body with
@@ -9160,10 +9432,13 @@ function Get-PimManagerLicenseBody {
         # §95.2: the licence request client's state for the admin -- status + message only, NEVER the pull token.
         $lrState = $null; try { $lrState = Get-PimSetting -Name 'LicenceRequestState' } catch { $lrState = $null }
         $lrOn = $false; try { $lrOn = [bool](Test-PimFeatureEnabled -Key 'licence.autoRequest') } catch { $lrOn = $false }
-        $b['licenceRequest'] = [ordered]@{ enabled = $lrOn; status = "$($lrState.status)"; message = "$($lrState.message)"; updatedUtc = "$($lrState.updatedUtc)" }
+        $lrAsk = $null; try { $lrAsk = Get-PimSetting -Name 'LicenceRequestAsked' } catch { $lrAsk = $null }
         # COMMUNITY-CLAIM-ON-YES: the Community switch "Connect this install to Invardia" (shown for Community only). Never the key.
         # COMMUNITY-TEXT-1: not when the licence could not be read -- then it is not known that this is Community.
         if ($b['editionKnown']) { try { $b['invardiaConnect'] = Get-PimManagerInvardiaConnectView } catch { } }
+        # that same view knows whether this is an install that asks by itself (a licence file, an install key or a Pro / trial install)
+        $lrAuto = [bool]($lrOn -and $b['invardiaConnect'] -and -not $b['invardiaConnect'].shown)
+        $b['licenceRequest'] = Get-PimManagerLicenceRequestView -Body $b -Enabled $lrOn -State $lrState -Ask $lrAsk -Automatic $lrAuto
         return $b
     }
     catch {
@@ -9344,6 +9619,34 @@ SELECT Entity, Op, COUNT(*) AS N FROM pim.CommitJournal WHERE CommitId = @c AND 
         return [pscustomobject]$s
     } catch { return $null }
 }
+function Get-PimManagerSaveNotThere {
+    <#
+      SAVED-MEANS-READ-1, for every list. Reads back what commit -Id wrote: '' = the lists hold it. Otherwise the text for the person: it is
+      not known whether it was saved. The history is written in the same transaction and holds each line as it was asked for, so the lines
+      are compared with it. A line somebody changed after this commit doesn't count: that change has its own line in the history.
+    #>
+    param([Parameter(Mandatory)][string]$Id)
+    $why = ''
+    try {
+        $away = @(Invoke-PimSqlQuery -ConnectionString $script:PimSqlCs -Parameters @{ c = $Id } -Sql @"
+SELECT TOP 5 j.Entity, j.[Key] FROM pim.CommitJournal j LEFT JOIN pim.Rows r ON r.Entity = j.Entity AND r.[Key] = j.[Key]
+ WHERE j.CommitId = @c AND NOT EXISTS (SELECT 1 FROM pim.CommitJournal n WHERE n.Entity = j.Entity AND n.[Key] = j.[Key] AND n.Id > j.Id)
+   AND ((j.AfterJson IS NULL AND r.[Key] IS NOT NULL) OR (j.AfterJson IS NOT NULL AND (r.[Key] IS NULL OR r.DataJson COLLATE Latin1_General_BIN2 <> j.AfterJson COLLATE Latin1_General_BIN2)))
+ ORDER BY j.Id
+"@ | Where-Object { $_ })
+        if ($away.Count) { $why = "the list does not show what you asked for ($(@($away | ForEach-Object { "$($_.Entity): $($_.Key)" }) -join ', '))" }
+    } catch { $why = 'the list could not be read back'; Write-Warning "  [commit] $why after commit $Id`: $($_.Exception.Message)" }
+    if (-not $why) { return '' }
+    return "It is not known whether your changes were saved: $why. Reload the page and look before you save again."
+}
+
+function Write-PimManagerSaveUnknown {
+    # SAVED-MEANS-READ-1: the line in the audit log of a save nobody knows the outcome of: never "ok", never "failed".
+    param([Parameter(Mandatory)][string]$Target, [string]$Id = '', [string]$Why = '')
+    try { Write-PimManagerAuditEvent -Action 'commit.not-known' -Target $Target -CorrelationId $Id -Result 'unknown' -After ([ordered]@{ note = $Why }) }
+    catch { Write-Warning "  [audit] it is not known whether $Target was saved, and that could not be written to the audit log: $($_.Exception.Message)" }
+}
+
 function New-PimManagerResponseCapture {
     # Stands in for an HttpListenerResponse (the MCP commit tool uses the same shape): Write-JsonResponse writes into it.
     $cap = [pscustomobject]@{ StatusCode = 0; ContentType = ''; ContentLength64 = 0; OutputStream = (New-Object System.IO.MemoryStream); Headers = (New-Object System.Net.WebHeaderCollection) }
@@ -9383,11 +9686,31 @@ function Get-PimManagerCommitStatus {
     }
     $j = Get-PimManagerCommitJournalSummary -Id $Id
     if ($j -and $j.rows -gt 0) {
+        $notThere = Get-PimManagerSaveNotThere -Id $Id
+        if ($notThere) { return [ordered]@{ id = $Id; state = 'done'; base = (@($j.entities) -join ','); status = 503; saved = $false; body = [ordered]@{ ok = $false; outcomeUnknown = $true; error = $notThere } } }
         return [ordered]@{ id = $Id; state = 'journal'; base = (@($j.entities) -join ','); status = 200; saved = $true
-                           body = [ordered]@{ ok = $true; commitId = $Id; adds = $j.adds; removes = $j.removes; modifies = $j.modifies } }
+                           body = [ordered]@{ ok = $true; commitId = $Id; adds = $j.adds; removes = $j.removes; modifies = $j.modifies
+                               lists = @(foreach ($e in @($j.entities)) { $one = Get-PimManagerCommitJournalSummary -Id $Id -Base $e; [ordered]@{ ok = $true; base = $e; commitId = $Id; adds = [int]$one.adds; removes = [int]$one.removes; modifies = [int]$one.modifies } }) } }
     }
     return [ordered]@{ id = $Id; state = 'unknown'; saved = $false; journalReadable = ($null -ne $j)
                        note = $(if ($null -eq $j) { 'The change journal could not be read, so it is not known whether this commit was saved.' } else { 'No record of this commit: nothing of it was saved.' }) }
+}
+
+function Add-PimManagerNewerNote {
+    <#
+      KEEP-NEWER-1: a prepared change whose field somebody else changed since is given .newer = { by; at }, so the page can say who
+      and when beside the two values. For the answer to the page only: it is not stored.
+    #>
+    param([Parameter(Mandatory)][string]$Base, [AllowEmptyCollection()][object[]]$Changes = @(), [AllowEmptyCollection()][object[]]$Stored = @())
+    $mods = @(@($Changes) | Where-Object { $null -ne $_ -and "$($_.op)" -eq 'modify' -and $null -ne $_.before })
+    if (-not $mods.Count) { return }
+    $ix = (New-PimSharedPendingRowIndex -Base $Base -Rows $Stored).byKey
+    foreach ($c in $mods) {
+        if (-not $ix.ContainsKey("$($c.key)")) { continue }
+        if (-not @((Merge-PimChangedFields -Stored $ix["$($c.key)"][0] -Before $c.before -Row $c.row -Fields @(Get-PimSharedPendingChangedColumns $c)).conflicts).Count) { continue }
+        $w = @(Add-PimManagerWhoChanged -Base $Base -Items @([ordered]@{ key = "$($c.key)" }))[0]
+        if ($w.Contains('by')) { $c['newer'] = [ordered]@{ by = $w['by']; at = $w['at'] } }
+    }
 }
 
 function Get-PimManagerPendingAppliedRows {
@@ -9397,11 +9720,16 @@ function Get-PimManagerPendingAppliedRows {
       it will judge the commit. A modify / remove drops the stored row of that key; an add / modify appends its row.
     #>
     param([Parameter(Mandatory)][string]$Base, [AllowNull()][object[]]$Rows, [AllowNull()][object[]]$Changes)
-    $drop = @{}
+    $drop = @{}; $is = @{}
     foreach ($c in @($Changes)) { if ($null -ne $c -and "$($c.op)" -in @('modify', 'remove')) { $drop["$($c.key)"] = $true } }
     $out = New-Object System.Collections.Generic.List[object]
-    foreach ($r in @($Rows)) { if ($null -eq $r) { continue }; if ($drop.Count -and $drop.ContainsKey("$(Get-PimSharedPendingRowKey -Base $Base -Row $r)")) { continue }; $out.Add($r) }
-    foreach ($c in @($Changes)) { if ($null -ne $c -and "$($c.op)" -in @('add', 'modify') -and $null -ne $c.row) { $out.Add([pscustomobject]$c.row) } }
+    foreach ($r in @($Rows)) { if ($null -eq $r) { continue }; if ($drop.Count) { $k = "$(Get-PimSharedPendingRowKey -Base $Base -Row $r)"; if ($drop.ContainsKey($k)) { $is[$k] = $r; continue } }; $out.Add($r) }
+    foreach ($c in @($Changes)) {
+        if ($null -eq $c -or "$($c.op)" -notin @('add', 'modify') -or $null -eq $c.row) { continue }
+        # KEEP-NEWER-1: a changed line is the stored line with only the changed fields
+        if ("$($c.op)" -eq 'modify' -and $is.ContainsKey("$($c.key)") -and $null -ne $c.before) { $out.Add((Merge-PimChangedFields -Stored $is["$($c.key)"] -Before $c.before -Row $c.row -Fields @(Get-PimSharedPendingChangedColumns $c)).row) }
+        else { $out.Add([pscustomobject]$c.row) }
+    }
     return @($out.ToArray())
 }
 function Select-PimManagerCommitValidationErrors {
@@ -9441,11 +9769,14 @@ function Invoke-PimManagerCommitValidationGate {
     foreach ($a in @($Diff.adds)) { if ($null -ne $a) { $k = & $keyOf $a; if ($k) { $touched.Add($k) } } }
     foreach ($m in @($Diff.modifies)) { if ($null -ne $m -and $null -ne $m.after) { $k = & $keyOf $m.after; if ($k) { $touched.Add($k) } } }
     if ($touched.Count -eq 0) { return @{ allowed = $true; status = 200; body = $null; ran = $false } }
+    # ONE-SAVE-1: the lists of one save are checked together, after the last one (Save-PimManagerCommitTogether): a line may name what another list brings
+    $together = $script:PimCommitTogether
+    if ($together -and -not $together.checking) { $together.toCheck.Add(@{ base = $Base; after = @($AfterRows); diff = $Diff }); return @{ allowed = $true; status = 200; body = $null; ran = $false } }
     $useSnapshot = $false
     if (-not $Validate) {
         if (-not (Get-Command Invoke-PimPreflightValidation -ErrorAction SilentlyContinue)) { return @{ allowed = $true; status = 200; body = $null; ran = $false } }
         $Validate = { param([hashtable]$Pending) Invoke-PimPreflightValidation -PendingRows $Pending }
-        $useSnapshot = $true
+        $useSnapshot = -not ($together -and $together.report)
     }
     $judged = @(@($AfterRows) | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } })
     # C5 (3.1.108): the validator reads every entity through Read-PimRows -- one SQL connection each (a 400-row commit went
@@ -9468,7 +9799,8 @@ function Invoke-PimManagerCommitValidationGate {
             $script:PimTenantCacheGateMemo = @{}   # one read per tenant-cache kind for this run (Get-PimTenantCacheEntry)
         }
         $script:PimReadRowsGateNoScope = $true
-        $rep = & $Validate @{ $Base = $judged }
+        if ($together -and $together.report) { $rep = $together.report }   # one check for all lists of the save
+        else { $rep = & $Validate $(if ($together) { $together.final } else { @{ $Base = $judged } }); if ($together) { $together.report = $rep } }
     }
     catch {
         return @{ allowed = $false; status = 409; body = [ordered]@{ ok = $false; base = $Base; gate = 'validation'
@@ -9569,6 +9901,8 @@ function Invoke-PimManagerCsvPut {
         # Not in this process's memory (a restart, another replica) but in the change journal: it landed. Never apply twice.
         $__j = Get-PimManagerCommitJournalSummary -Id $__ccid -Base $base
         if ($__j -and $__j.rows -gt 0) {
+            $__notThere = Get-PimManagerSaveNotThere -Id $__ccid
+            if ($__notThere) { Write-JsonResponse -Response $resp -Status 503 -Body ([ordered]@{ ok = $false; base = $base; outcomeUnknown = $true; error = $__notThere }); return 503 }
             $__rh = ''; $__rn = 0
             try { $__sr = @(Get-PimSqlRows -ConnectionString $script:PimSqlCs -Entity $base); $__rn = $__sr.Count; $__rh = Get-PimRowsHash -Rows $__sr } catch { $__rh = '' }
             Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; base = $base; path = 'sql'; alreadyCommitted = $true; commitId = $__ccid
@@ -9708,6 +10042,20 @@ function Invoke-PimManagerCsvPut {
     }
     $concurrencyNote = if ($baseRowsHash) { 'checked' } else { 'NOT checked (no baseRowsHash sent)' }
 
+    # KEEP-NEWER-1: a newer change is never overwritten by an older one. The list may be read a moment ago and a line in it still carry
+    # the older value of a field nobody changed on purpose. The page says which fields were changed and what they were; for a page from
+    # before the update the prepared changes tell. One such field = nothing is saved.
+    $fromPage = [bool]($body -and $body.PSObject.Properties['changed'])
+    $newer = @(Get-PimCommitNewerChanges -Base $base -Stored @($current.rows) -Submitted @($rowsOrdered) -FromThePage:$fromPage -Changed $(if ($fromPage) { @($body.changed) } else { $null }) `
+        -Staged $(if ($__spDoc -and $__spDoc.bases.ContainsKey($base)) { @($__spDoc.bases[$base].changes) } else { @() }) -WholeListChecked:([bool]$baseRowsHash))
+    if ($newer.Count) {
+        $newer = @(Add-PimManagerWhoChanged -Base $base -Items $newer)
+        Write-PimManagerAuditEvent -Action 'commit.list-changed' -Target $base -Result 'denied' -After ([ordered]@{ note = 'a field was changed by somebody else meanwhile; nothing was saved'; lines = @($newer | ForEach-Object { "$($_.key): $($_.field)" }) })
+        Write-JsonResponse -Response $resp -Status 409 -Body ([ordered]@{ ok = $false; base = $base; gate = 'newer-change'; readField = 'changed'; fields = $newer
+            error = "Nothing was saved: somebody else changed the same field after you read it. $(Get-PimManagerNewerText -Items $newer) $(if ($fromPage) { 'Choose which value stays.' } else { 'Reload this page, look at your prepared changes and commit again.' + " A program sends 'changed' too: which fields it changed, and what they were before." })" })
+        return 409
+    }
+
     # 🔴 BUG-198 -- MERGE THE CALLER'S VISIBLE SLICE INTO THE FULL STORED SET. A scoped caller only ever
     # sees (SEC-43) and sends their own slice; the old code diffed that slice against the WHOLE entity and
     # full-set-replaced it, deleting every row outside their scope, while the delta guard and the audit
@@ -9721,7 +10069,7 @@ function Invoke-PimManagerCsvPut {
         if (@($merge.collisions).Count -gt 0) {
             Write-JsonResponse -Response $resp -Status 403 -Body ([ordered]@{
                 ok = $false; base = $base; gate = 'scope'
-                error = "$(@($merge.collisions).Count) submitted row(s) would overwrite a row outside your delegated scope -- refused, nothing was saved."
+                error = "$(@($merge.collisions).Count) submitted row(s) would overwrite a row outside your delegated scope -- refused, nothing was saved.$(if ($base -eq 'Account-Definitions-Admins' -and "$((Get-PimManagerRole).role)" -eq 'Delegated') { ' You cannot change or take out an administrator in this list, also not one of your own department: use My people. Remove there asks a PIM administrator.' })"
                 denied = @($merge.collisions)
             })
             return 403
@@ -9804,6 +10152,16 @@ function Invoke-PimManagerCsvPut {
             Write-JsonResponse -Response $resp -Status 403 -Body ([ordered]@{ ok = $false; base = $base; gate = 'delegated'; error = "$($dw.reason)"; denied = @($dw.denied) })
             return 403
         }
+        if ($commitSource -eq 'gui') { $commitSource = 'owner' }   # no administrator (Test-PimQueueByAdministrator)
+        if ($base -eq 'Account-Definitions-Admins') {
+            # KEEP-NEWER-QUEUE-1: the same as Extend on My people
+            $endMoved = @(@($diff.modifies) | Where-Object { @($_.diffCols | Where-Object { $_ -in 'AutoDisableDate', 'OffboardDate' }).Count } | ForEach-Object { $_.before })
+            $endOff = $(if ($endMoved.Count) { Get-PimManagerOffboardWaiting -Rows $endMoved } else { $null })
+            if ($endOff -and (-not $endOff.known -or $endOff.name)) {
+                Write-PimManagerAuditEvent -Action 'delegated.commit' -Target $base -Result 'denied' -After ([ordered]@{ by = $delegCtx.identity; as = $delegCtx.source; reason = $endOff.text })
+                $endCode = $(if ($endOff.known) { 409 } else { 503 }); Write-JsonResponse -Response $resp -Status $endCode -Body ([ordered]@{ ok = $false; base = $base; gate = 'being-switched-off'; error = $endOff.text }); return $endCode
+            }
+        }
     }
     # ADMIN-TAKEOVER-1: a change of where an administrator's mail (a new one-time pass) goes follows the level rule -- on the rows
     # of the administrators and on the owners of a department. Before any approval is raised below; refused whole.
@@ -9823,11 +10181,25 @@ function Invoke-PimManagerCsvPut {
     # row carrying one is held whole) and an offboard approval is raised per admin (Request-PimManagerOffboardHold,
     # the /modify outcome) when the body carries a justification. Every other change in the commit is kept.
     $offboardHolds = @()
+    # WAIT-WHOLE-SAVE-1: what a second person has to say yes to ($null = nobody); for more lists together it was made before the first one
+    if (-not $script:PimCommitTogether) { $script:PimSaveWait = New-PimManagerSaveWait -Lists @(@{ base = $base; body = $body }) }
+    $__wait = $script:PimSaveWait
     $__savedAudit = [System.Collections.Generic.List[object]]::new()   # what this commit does to an admin: into the audit log once it IS saved
     $__delPinsToWrite = [System.Collections.Generic.List[object]]::new()   # R1-02: written just before the safe commit
     if ($base -eq 'Account-Definitions-Admins' -and (Get-Command Get-PimAdminDisableHolds -ErrorAction SilentlyContinue)) {
         $adh = Get-PimAdminDisableHolds -Before @($current.rows) -After @($rowsOrdered) -Base $base
         $offboardHolds = @($adh.holds)
+        # EMERGENCY-NEVER-ASKED-1: an emergency account is never switched off or deleted by a save: refused here, before a yes is asked for or used
+        $__bgNow = $null
+        if ($offboardHolds.Count -gt 0) {
+            $__bgNow = @(Get-PimBreakGlassIdentifiers)
+            $__bgNo = Get-PimManagerSaveEmergency -Holds $offboardHolds -Before @($current.rows) -Base $base -BreakGlass $__bgNow
+            if ($__bgNo) {
+                Write-PimManagerAuditEvent -Action 'admin.offboard.refused' -Target "$base" -Result 'denied' -After ([ordered]@{ by = "$((Get-PimManagerRole).identity)"; admins = @($__bgNo.admins); reason = "$($__bgNo.error)" })
+                Write-JsonResponse -Response $resp -Status $__bgNo.status -Body ([ordered]@{ ok = $false; base = $base; gate = "$($__bgNo.gate)"; error = "$($__bgNo.error)" })
+                return $__bgNo.status
+            }
+        }
         # Section 96.5 D1 (a): AccountStatus=Deleted (delete the ACCOUNT) is a SuperAdmin decision -- the GUI hides the
         # button for anyone else, and this is the server half: a commit from a lower role that stages it is refused whole.
         $delHeld = @($offboardHolds | Where-Object { $_ -and $_.fields -and "$($_.fields['AccountStatus'])".Trim() -ieq 'Deleted' })
@@ -9862,11 +10234,12 @@ function Invoke-PimManagerCsvPut {
                     $__row = $__curByKey["$($__d.key)".Trim().ToLowerInvariant()]
                     $__du = if ("$($__row.UserPrincipalName)".Trim()) { "$($__row.UserPrincipalName)".Trim() } else { "$($__d.upn)" }
                     $__oid = Resolve-PimManagerAdminObjectId -Upn $__du
+                    if ($__oid.id -and $__bgNow -contains "$($__oid.id)") { $__delDenied += "${__du}: this is an emergency account under another name, it is never deleted here"; continue }
                     if (-not $__oid.id) { $__delDenied += "${__du}: the account could not be pinned ($($__oid.error)) -- an account is deleted only by its object id, read when it is chosen"; continue }
                     # R1-02: the pin is BUILT here (a bad object id refuses now) but WRITTEN only once every later refusal gate
                     # has passed (Add-PimManagerCommitDeletePins, just before the safe commit) -- a refused commit leaves no
                     # approved pin behind.
-                    try { $__delPinsToWrite.Add((New-PimAdminDeletePin -Key $__du -Upn $__du -ObjectId $__oid.id -Source local -RequestId "commit:$base" -RequestedBy "$($__delCaller.identity)" -ApprovedBy "$($__delCaller.identity)" -Note 'Delete account committed through Review & commit')) }
+                    try { $__delPinsToWrite.Add((New-PimAdminDeletePin -Key $__du -Upn $__du -ObjectId $__oid.id -Source local -RequestId "commit:${base}:$([guid]::NewGuid().ToString('N'))" -RequestedBy "$($__delCaller.identity)" -ApprovedBy "$($__delCaller.identity)" -Note 'Delete account committed through Review & commit')) }
                     catch { $__delDenied += "${__du}: the delete could not be recorded ($($_.Exception.Message))" }
                 }
             }
@@ -9906,7 +10279,7 @@ function Invoke-PimManagerCsvPut {
             foreach ($__r in @($current.rows)) { $__k = "$(Get-PimStoreRowKey -Base $base -Row $__r)".Trim().ToLowerInvariant(); if ($__k) { $__saCur[$__k] = $__r } }
             foreach ($__h in @($offboardHolds)) {
                 if ($null -eq $__h -or "$($__h.kind)" -ne 'modify') { continue }
-                $__saNeed = Get-PimManagerOffboardApprovalNeed -AdminRow $__saCur["$($__h.key)".Trim().ToLowerInvariant()] -Identity "$($__saRole.identity)" -Role "$($__saRole.role)"
+                $__saNeed = Get-PimManagerOffboardApprovalNeed -AdminRow $__saCur["$($__h.key)".Trim().ToLowerInvariant()] -Identity "$($__saRole.identity)" -Role "$($__saRole.role)" -BreakGlass $__bgNow
                 if ($__saNeed.rule -in @('not-a-person', 'settings-unread', 'unclassified', 'break-glass')) { $__selfApprove = $false; break }
             }
         }
@@ -9927,13 +10300,18 @@ function Invoke-PimManagerCsvPut {
             $__obRole = Get-PimManagerRole; $__obCaller = $null
             $__obJust = "$(if ($body -and $body.PSObject.Properties['justification']) { $body.justification })".Trim()
             $__obCur = @{}; foreach ($__r in @($current.rows)) { $__k = "$(Get-PimStoreRowKey -Base $base -Row $__r)".Trim().ToLowerInvariant(); if ($__k) { $__obCur[$__k] = $__r } }
-            $__obDirect = @(); $__obDenied = @(); $__obNoWhy = @()
+            $__obDirect = @(); $__obDenied = @(); $__obNoWhy = @(); $__obWait = @(); $__obNever = @()
             foreach ($__h in @($offboardHolds)) {
+                if ($__wait -and $__h -and "$($__h.kind)" -ne 'modify') { $__obNever += "$($__h.upn) (a new administrator who would be switched off at once)" }
                 if ($null -eq $__h -or "$($__h.kind)" -ne 'modify') { continue }
                 $__row = $__obCur["$($__h.key)".Trim().ToLowerInvariant()]
-                $__need = Get-PimManagerOffboardApprovalNeed -AdminRow $__row -Identity "$($__obRole.identity)" -Role "$($__obRole.role)"
+                $__need = Get-PimManagerOffboardApprovalNeed -AdminRow $__row -Identity "$($__obRole.identity)" -Role "$($__obRole.role)" -BreakGlass $__bgNow
                 if ($__need.rule -eq 'settings-unread') { Write-JsonResponse -Response $resp -Status 503 -Body ([ordered]@{ ok = $false; base = $base; gate = 'settings-unread'; error = "$($__need.reason)" }); return 503 }
                 $__h | Add-Member -NotePropertyName 'approvalNeed' -NotePropertyValue $__need -Force
+                if ($__need.required -and $__wait) {   # the whole save waits -- but an emergency account is never switched off here, whoever says yes
+                    $__own = Get-PimManagerOffboardApprovalNeed -AdminRow $__row -Identity "$($__obRole.identity)" -Role "$($__obRole.role)" -MakerChecker $false -BreakGlass $__bgNow
+                    if ($__own.rule -in @('break-glass', 'unclassified', 'not-a-person', 'settings-unread')) { $__obNever += "$($__h.upn) ($($__own.reason))" } else { $__obWait += $__h }
+                }
                 if ($__need.required) { continue }
                 if ($null -eq $__obCaller) { $__obCaller = Get-PimRevauditCaller -Admins @($current.rows) }
                 $__v = Test-PimRevauditAdminTarget -Caller $__obCaller -AdminRow $__row -Action remove
@@ -9953,6 +10331,19 @@ function Invoke-PimManagerCsvPut {
                     error = "This offboards an administrator with high rights ($($__obNoWhy -join ', ')), so a justification is required. Nothing was saved." })
                 return 409
             }
+            if ($__obNever.Count -gt 0) {
+                Write-JsonResponse -Response $resp -Status 409 -Body ([ordered]@{ ok = $false; base = $base; gate = 'save-waits'
+                    error = "Nothing was saved. This cannot be saved here, also not with the yes of a second person: $($__obNever -join '; '). Take that change out and commit again." })
+                return 409
+            }
+            if ($__obWait.Count -gt 0) {
+                if (-not $callerScope.isSuperAdmin -and $callerScope.profile -and (Get-Command Test-PimPortalRowsInScope -ErrorAction SilentlyContinue)) {
+                    $__wScope = Test-PimPortalRowsInScope -Profile $callerScope.profile -Rows @(Get-PimManagerDiffTouchedRows -Diff $diff) -Base $base -RequireManage
+                    if (-not $__wScope.allowed) { Write-JsonResponse -Response $resp -Status 403 -Body ([ordered]@{ ok = $false; base = $base; error = "$($__wScope.reason)"; denied = @($__wScope.denied) }); return 403 }
+                }
+                foreach ($__h in $__obWait) { $__wait.waits.Add(@{ upn = $(if ("$($__h.upn)".Trim()) { "$($__h.upn)".Trim() } else { "$($__h.key)" }); fields = $__h.fields }) }
+                $__obDirect += $__obWait   # the lines are checked as they will be saved; Get-PimManagerSaveWaitAnswer decides whether they are
+            }
             if ($__obDirect.Count -gt 0) {
                 $__byKey = @{}
                 for ($__i = 0; $__i -lt @($adh.rows).Count; $__i++) { $__k = "$(Get-PimStoreRowKey -Base $base -Row $adh.rows[$__i])".Trim().ToLowerInvariant(); if ($__k) { $__byKey[$__k] = $__i } }
@@ -9961,6 +10352,10 @@ function Invoke-PimManagerCsvPut {
                     if ($__byKey.ContainsKey($__k)) {
                         $__row = $adh.rows[$__byKey[$__k]]
                         foreach ($__c in @($__h.fields.Keys)) { if ($__row -is [System.Collections.IDictionary]) { $__row[$__c] = $__h.fields[$__c] } else { $__row | Add-Member -NotePropertyName $__c -NotePropertyValue $__h.fields[$__c] -Force } }
+                    }
+                    if ($__obWait -contains $__h) {
+                        if ($__wait.yes) { $__savedAudit.Add(@{ Action = 'admin.offboard.approved'; Target = "$($__h.upn)"; After = ([ordered]@{ by = "$($__obRole.identity)"; base = $base; fields = $__h.fields; justification = "$($__wait.yes.justification)"; approvedBy = "$($__wait.yes.approver)"; approvalId = "$($__wait.yes.id)" }) }) }
+                        continue
                     }
                     $__obAft = [ordered]@{ by = "$($__obRole.identity)"; base = $base; fields = $__h.fields; justification = $__obJust; rule = "$($__h.approvalNeed.rule)"; via = "review-save $base" }
                     if ($__h.approvalNeed.sensitive) { $__obW = ConvertTo-PimSecondPersonAudit -Alone $true -Multifactor (Get-PimManagerRequestMultifactor -Request $req); foreach ($__c in @($__obW.Keys)) { $__obAft[$__c] = $__obW[$__c] } }
@@ -10011,10 +10406,12 @@ function Invoke-PimManagerCsvPut {
     if ($offboardHolds.Count -gt 0 -and ($diff.adds.Count + $diff.removes.Count + $diff.modifies.Count) -eq 0) {
         # Nothing else in this commit: nothing is written. 202 = every held admin has an offboard approval
         # raised; 409 = at least one has not (no justification, surface off, a new row) -- say why, per admin.
+        $__others = [bool]$script:PimCommitTogether
+        if ($__others) { [void](Step-PimManagerCommitTogether) }   # ONE-SAVE-1: the other lists first; refused = nothing is asked either (it throws)
         $holdRes = & $raiseOffboardHolds
         $allRaised = (@($holdRes | Where-Object { -not $_.approvalRaised }).Count -eq 0)
         $st = if ($allRaised) { 202 } else { 409 }
-        $holdMsg = "Nothing else was saved: $(@($holdRes).Count) admin change(s) would disable the account on the next engine run, which is an OFFBOARD and needs approval. " + (@($holdRes | ForEach-Object { $_.note }) -join ' ')
+        $holdMsg = "$(if ($__others) { 'The other lists were saved' } else { 'Nothing else was saved' }): $(@($holdRes).Count) admin change(s) would disable the account on the next engine run, which is an OFFBOARD and needs approval. " + (@($holdRes | ForEach-Object { $_.note }) -join ' ')
         $holdBody = [ordered]@{
             ok = $allRaised; base = $base; changed = 0; adds = 0; removes = 0; modifies = 0; rowCount = @($rowsOrdered).Count
             gate = 'offboard-approval'; approvalRequired = $true; offboardHeld = $true
@@ -10063,11 +10460,16 @@ function Invoke-PimManagerCsvPut {
         $mc = Test-PimAuthoringCommitAllowed -Action 'review-save' -Base $base -Rows $gateRows -Requests $reqs
         if ($mc.gate -eq 'settings-unread') { Write-JsonResponse -Response $resp -Status 503 -Body ([ordered]@{ ok = $false; base = $base; gate = 'settings-unread'; error = "$($mc.reason)" }); return 503 }
         if (-not $mc.allowed) {
-            Write-JsonResponse -Response $resp -Status 409 -Body ([ordered]@{
+            $__mcBody = [ordered]@{
                 ok = $false; base = $base; gate = "$($mc.gate)"; error = "$($mc.reason)"
                 approvalRequired = $true; target = "$($mc.target)"; reasons = @($mc.reasons)
-            })
-            return 409
+            }
+            # WAIT-WHOLE-SAVE-1: the one yes to the whole save covers this list too. Not known yet whether the save waits = answered at the end
+            if (-not ($script:PimSaveWait -and "$($mc.gate)" -eq 'needs-approval' -and ($script:PimSaveWait.yes -or $script:PimSaveWait.waits.Count -or $script:PimCommitTogether))) {
+                Write-JsonResponse -Response $resp -Status 409 -Body $__mcBody
+                return 409
+            }
+            $script:PimSaveWait.needs.Add(@{ base = $base; status = 409; body = $__mcBody })
         }
     }
 
@@ -10120,6 +10522,18 @@ function Invoke-PimManagerCsvPut {
                     return 403
                 }
             }
+        }
+    }
+
+    # TYPED-OWNER-1: an owner, sponsor or approver that is new on a line must be a person in the directory. What the line already had
+    # is not asked about; an undo and a restore (SuperAdmin only) put back what was stored before.
+    $ownersFound = @{}   # written with the list, in the same transaction
+    if (-not $undoOf -and $commitSource -ne 'restore' -and @(Get-PimOwnerColumns $base).Count) {
+        $ownNo = Get-PimManagerOwnerChangeRefusal -Diff $diff -Base $base -Into $ownersFound
+        if ($ownNo) {
+            Write-PimManagerAuditEvent -Action 'commit.owner-unknown' -Target $base -Result 'denied' -After ([ordered]@{ reason = $ownNo })
+            Write-JsonResponse -Response $resp -Status 409 -Body ([ordered]@{ ok = $false; base = $base; gate = 'owner-unknown'; error = $ownNo })
+            return 409
         }
     }
 
@@ -10379,6 +10793,12 @@ function Invoke-PimManagerCsvPut {
     # transactional apply, automatic rollback-to-snapshot on any failure.
     & $__lap 'uplink+replication'
     $mcApprover = if ($mc -and "$($mc.gate)" -eq 'approved' -and $mc.approval) { "$($mc.approval.approver)" } else { '' }
+    $mcApprovalId = if ($mcApprover) { "$($mc.approval.id)" } else { '' }
+    if ($script:PimSaveWait -and $script:PimSaveWait.yes) { $mcApprover = "$($script:PimSaveWait.yes.approver)"; $mcApprovalId = "$($script:PimSaveWait.yes.id)" }
+    if (-not $script:PimCommitTogether) {
+        $__waitSays = Get-PimManagerSaveWaitAnswer -Wait $script:PimSaveWait
+        if ($__waitSays) { Write-JsonResponse -Response $resp -Status $__waitSays.status -Body $__waitSays.body; return $__waitSays.status }
+    }
     # R1-02: every refusal gate has passed -- NOW the account deletes are pinned (by the object id read above), still before
     # anything is saved. A pin that cannot be written refuses the commit whole and takes back the ones already written.
     $__pinW = @()
@@ -10398,28 +10818,33 @@ function Invoke-PimManagerCsvPut {
         $__goAudit = @{ Action = $(if ($letGoPeople.Count) { 'admin.stop-managing' } else { 'access.stop-managing' }); Target = $(if ($letGoPeople.Count) { $letGoPeople -join ', ' } else { $base })
             After = [ordered]@{ base = $base; people = @($letGoPeople); accessKept = $__stays; note = 'no longer managed by PIM Manager; the account and this access stay at Microsoft as they are, and no run or clean-up takes them away' } }
     }
+    # ONE-YES-ONE-CHANGE-1: every approval this save goes by is used up in its own transaction: its own, those of the lines that are let go, the proposal
+    $__uses = @(@($letGoUsed) + @($(if ($mc -and "$($mc.gate)" -eq 'approved' -and $mc.approval) { "$($mc.approval.id)" }), "$script:CurrentAppProposalId") | Where-Object { "$_".Trim() })
     try {
-        $commitRes = Invoke-PimManagerSafeCommit -Base $base -NewRows $rowsOrdered -Current $current -SqlMode:$sqlMode -Classification $spClass -Approver $mcApprover -Source $(if ($undoOf) { 'undo' } else { $commitSource }) -UndoOf $undoOf -CommitId $__ccid -RetiredGroupGateDone -StopManaging $letGo.ToArray() -StopManagingAudit $__goAudit `
-                        -ApprovalId $(if ($mcApprover -and $mc.approval) { "$($mc.approval.id)" } else { '' })
+        $commitRes = Invoke-PimManagerSafeCommit -Base $base -NewRows $rowsOrdered -Current $current -SqlMode:$sqlMode -OwnersFound $ownersFound -Classification $spClass -Approver $mcApprover -Source $(if ($undoOf) { 'undo' } else { $commitSource }) -UndoOf $undoOf -CommitId $__ccid -RetiredGroupGateDone -StopManaging $letGo.ToArray() -StopManagingAudit $__goAudit `
+                        -ApprovalId $mcApprovalId -SaveWait $script:PimSaveWait -UsesApprovals $__uses
     } catch {
-        # R1-02: the rows did not land -- the delete pins of this commit are taken back (never an approved pin left behind).
-        if ($__pinW.Count -gt 0) { Undo-PimManagerCommitDeletePins -Written @($__pinW) }
+        # R1-02: the rows did not land -- the delete pins of this commit are taken back (never an approved pin left behind). When it is not
+        # known whether they landed, the mark stays: without it an account whose line does say Deleted would never be deleted.
+        if ($_.Exception.Data['PimCommitUnknown'] -and $__pinW.Count -gt 0) { Write-Warning "  [commit] the delete mark of $($__pinW.Count) account(s) stays: it is not known whether the save landed." }
+        elseif ($__pinW.Count -gt 0) { Undo-PimManagerCommitDeletePins -Written @($__pinW) }
         # SAVE-ONLY-OWN-1: a colleague saved this list in the same moment -- the same answer as when that was seen at the start
         if (Test-PimSqlListChangedError -ErrorRecord $_) {
             Write-PimManagerAuditEvent -Action 'commit.list-changed' -Target $base -Result 'denied' -After ([ordered]@{ note = 'somebody else changed this list at the same moment; nothing was saved' })
             Write-JsonResponse -Response $resp -Status 409 -Body ([ordered]@{ ok = $false; base = $base; conflict = $true; gate = 'concurrency'; error = "$($_.Exception.Message)" })
             return 409
         }
-        # Nothing of it was saved. Surface the clear error.
-        Write-JsonResponse -Response $resp -Status 500 -Body @{ ok = $false; base = $base; error = "$($_.Exception.Message)" }
+        if ($_.Exception.Data['PimCommitUnknown'] -and -not $script:PimCommitTogether) { Write-PimManagerSaveUnknown -Target $base -Id "$__ccid" -Why "$($_.Exception.Message)" }
+        # Surface the clear error: nothing of it was saved, or it is not known.
+        Write-JsonResponse -Response $resp -Status 500 -Body @{ ok = $false; base = $base; error = "$($_.Exception.Message)"; outcomeUnknown = [bool]$_.Exception.Data['PimCommitUnknown'] }
         return 500
     }
     & $__lap 'backup+apply'
     $writtenPath = 'sql'
+    if (-not $script:PimCommitTogether) { Complete-PimManagerSaveWait -Wait $script:PimSaveWait }
     $mailNote = Send-PimRevauditMailNotice -Gate $mailGate   # ADMIN-TAKEOVER-1: '' = nobody's mail goes elsewhere
     foreach ($__a in $__savedAudit) { try { Write-PimManagerAuditEvent @__a -Result 'ok' -CorrelationId "$($commitRes.commitId)" } catch { Write-Warning "  [audit] '$($__a.Action)' for $($__a.Target) was saved, but not written to the audit log: $($_.Exception.Message)" } }
     if ($letGo.Count -or $letGoPeople.Count) {
-        foreach ($__id in $letGoUsed) { try { [void](Set-PimApprovalRequestExecuted -Id $__id) } catch { Write-Warning "  [maker/checker] the approval $__id that authorised this was NOT marked executed: $($_.Exception.Message)" } }
         $__lb = @($letGo | Where-Object { $_.takeOut } | ForEach-Object { $_.entity })
         if ($__lb.Count) { try { [void](Invoke-PimSharedPendingReconcile -ConnectionString $script:PimSqlCs -Bases $__lb -ReadRows { param($b) @(Get-PimSqlRows -ConnectionString $script:PimSqlCs -Entity $b) }) } catch { Write-Warning "  [pending] the lines that were let go were NOT cleared from the shared pending store: $($_.Exception.Message)" } }
     }
@@ -10443,13 +10868,6 @@ function Invoke-PimManagerCsvPut {
             $guardApprovalNote = "Saved -- but your approval could NOT be recorded ($($_.Exception.Message)), so the engine run will HOLD these removals. A SuperAdmin releases the held list on Operations > Guards."
             Write-PimManagerAuditEvent -Action 'guard.commit.approve' -Target $base -CorrelationId "$($commitRes.commitId)" -Result 'error' -After ([ordered]@{ error = "$($_.Exception.Message)"; base = $base })
         }
-    }
-    # 🔴 §33.28: an 'authoring' approval that authorised THIS commit is consumed ONCE, as the design says
-    # (Set-PimApprovalRequestExecuted). The PUT never latched it, so one approval stayed usable for every
-    # later sensitive commit on the same entity until it expired.
-    if ($mc -and "$($mc.gate)" -eq 'approved' -and $mc.approval -and (Get-Command Set-PimApprovalRequestExecuted -ErrorAction SilentlyContinue)) {
-        try { [void](Set-PimApprovalRequestExecuted -Id "$($mc.approval.id)") }
-        catch { Write-Warning "  [maker/checker] the approval $($mc.approval.id) that authorised this commit was NOT marked executed -- it could authorise another commit: $($_.Exception.Message)" }
     }
     Write-PimMutationLog -BaseName $base -Adds $diff.adds.Count -Removes $diff.removes.Count -Modifies $diff.modifies.Count -NewRowCount $rowsOrdered.Count -Diff $diff `
         -Concurrency $concurrencyNote -ScopeMerged:([bool]$slice.filtered) -Classification $spClass -Approver $mcApprover -CommitId "$($commitRes.commitId)"
@@ -10529,6 +10947,248 @@ function Invoke-PimManagerCsvPut {
     } catch { }
     Write-JsonResponse -Response $resp -Status $putStatus -Body $putOut
     return $putStatus
+}
+
+# ---------------------------------------------------------------------------
+# ONE-SAVE-1 -- ONE SAVE IS ONE TRANSACTION. "Commit all" sends every changed list in one request (POST /api/commit). All of them are
+# checked first, each one with every rule of Invoke-PimManagerCsvPut, and as if the lists before it were saved already. Only when no
+# list is refused are they written, in ONE database transaction (Invoke-PimSqlTogether). So all of it is saved, or nothing, and the
+# engine never finds half of it. It is started once, after everything is done.
+#
+# How: Invoke-PimManagerCsvPut runs for the first list up to the place where it would save (Invoke-PimManagerSafeCommit). There it
+# hands its rows over (Step-PimManagerCommitTogether), and the next list is checked. The last one saves them all; then every list
+# finishes its own work after the save (history, audit, mail, pending changes), exactly as when it is saved alone.
+# ---------------------------------------------------------------------------
+$script:PimCommitTogether = $null    # the save that is under way: only while Invoke-PimManagerCommitTogether runs
+$script:CurrentAppProposalId = ''     # the application's proposal that is being saved (Invoke-PimManagerAppChangeExecute)
+$script:PimSaveWait = $null          # the save needs a second person (New-PimManagerSaveWait); $null = it does not
+$script:PimRowsOfThisSave = $null    # list -> its rows as they will be saved, for the lists already checked (Get-PimSqlRows reads these)
+
+function Get-PimManagerCommitTogetherOrder {
+    <#
+      The order in which the lists of one save are checked: definitions, then the other lists, then assignments, so an assignment is
+      judged with the group it names. The administrators come last when one of them leaves or its account is deleted: their lines in the
+      other lists are then judged as this save leaves them.
+    #>
+    param([Parameter(Mandatory)][object[]]$Lists)
+    $rank = {
+        param($l)
+        if ("$($l.base)" -eq 'Account-Definitions-Admins') {
+            $rows = @(@($l.body.rows) | Where-Object { $null -ne $_ })
+            $keys = @{}
+            foreach ($r in $rows) {
+                if ("$($r.AccountStatus)".Trim() -ieq 'Deleted') { return 3 }
+                $k = "$(Get-PimStoreRowKey -Base $l.base -Row ([pscustomobject]$r))".Trim(); if ($k) { $keys[$k] = $true }
+            }
+            foreach ($r in @((Get-PimManagerVisibleSlice -Base $l.base -Rows @(Get-PimSqlRows -ConnectionString $script:PimSqlCs -Entity $l.base)).rows)) {
+                $k = "$(Get-PimStoreRowKey -Base $l.base -Row $r)".Trim(); if ($k -and -not $keys.ContainsKey($k)) { return 3 }
+            }
+            return 0
+        }
+        if ("$($l.base)" -match '^(PIM|Account)-Definitions-') { return 0 }
+        if ("$($l.base)" -like 'PIM-Assignments-*') { return 2 }
+        return 1
+    }
+    return @($Lists | ForEach-Object { [pscustomobject]@{ list = $_; rank = [int](& $rank $_) } } | Sort-Object rank, { "$($_.list.base)" } | ForEach-Object { $_.list })
+}
+
+function Step-PimManagerCommitTogether {
+    <#
+      Called where a list would be saved. -Part = that list, ready to save: @{ base; rows; seen; letGo; goLine; owners; ctx; snapshot } ($null = this
+      list has nothing to save). Checks the lists that are left, and after the last one saves them all. Returns the result of this
+      list's save; THROWS when nothing was saved, so the caller takes back what it prepared.
+    #>
+    param([AllowNull()][hashtable]$Part = $null)
+    $g = $script:PimCommitTogether
+    if ($Part) {
+        $g.parts.Add($Part)
+        $asSaved = [ordered]@{}
+        foreach ($r in @($Part.rows)) { if ($null -eq $r) { continue }; $k = "$(Get-PimStoreRowKey -Base $Part.base -Row $r)"; if ($k) { $asSaved[$k] = ($r | ConvertTo-Json -Depth 12 -Compress) } }
+        $script:PimRowsOfThisSave[$Part.base] = @($asSaved.GetEnumerator() | Sort-Object Key | ForEach-Object { [pscustomobject]@{ Entity = $Part.base; Key = "$($_.Key)"; DataJson = "$($_.Value)" } })
+    }
+    if ($g.next -lt $g.lists.Count) { Invoke-PimManagerCommitTogetherNext } else { Save-PimManagerCommitTogether }
+    if (-not $g.saved) {
+        if (-not $g.refusal.unknown) { throw 'Nothing was saved: another list of the same save was refused.' }
+        $lost = [System.Exception]::new('It is not known whether this save landed.'); $lost.Data['PimCommitUnknown'] = $true; throw $lost
+    }
+    if ($Part) { return $Part.result }
+}
+
+function Invoke-PimManagerCommitTogetherNext {
+    # Checks the next list; when this returns, everything is saved ($g.saved) or the first refusal is known ($g.refusal).
+    $g = $script:PimCommitTogether
+    $one = $g.lists[$g.next]; $g.next++
+    $answer = New-PimManagerResponseCapture; $code = 500; $broke = ''
+    try { $code = [int](Invoke-PimManagerCsvPut -base $one.base -spec $one.spec -resp $answer -PutBody $one.body -OutcomeRecorded) }
+    catch { $broke = "$($_.Exception.Message)"; $code = 500 }
+    $text = [System.Text.Encoding]::UTF8.GetString($answer.OutputStream.ToArray())
+    if ($g.saved -and ($broke -or $code -ge 500)) {
+        # it IS saved: a fault in the work after the save never says that it is not
+        $n = @(@($g.parts) | Where-Object { $_.base -eq $one.base } | ForEach-Object { if ($_.result) { [int]$_.result.rowsAffected } })[0]
+        Write-Warning "  [commit] $($one.base) was saved, but a step after the save failed: $(if ($broke) { $broke } else { $text })"
+        $code = 200
+        $text = [ordered]@{ ok = $true; base = $one.base; commitId = $g.id; rowCount = [int]$n; note = 'Saved, but a step after the save did not work. Look at the audit log before you go on.' } | ConvertTo-Json -Depth 4 -Compress
+    }
+    $one.status = $code; $one.text = $text
+    if ($g.saved -or $g.refusal) { return }
+    if ($broke -or $code -lt 300 -or -not $text.StartsWith('{')) {
+        $code = 500
+        $text = [ordered]@{ ok = $false; base = $one.base; error = "$(if ($broke) { $broke } else { 'This list gave no answer.' }) Nothing was saved." } | ConvertTo-Json -Depth 4 -Compress
+    }
+    $g.refusal = @{ base = $one.base; status = $code; text = $text }
+}
+
+function Save-PimManagerCommitTogether {
+    # Every list was checked: the check of all their lines together (a line may name what another list of this save brings), then ONE save.
+    $g = $script:PimCommitTogether
+    $refuse = { param([string]$RefusedBase, [int]$Status, $Body) $g.refusal = @{ base = $RefusedBase; status = $Status; text = ($Body | ConvertTo-Json -Depth 12 -Compress); unknown = [bool]$Body.outcomeUnknown } }
+    $asObjects = { param($Rows) , @(@($Rows) | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } }) }
+    foreach ($p in $g.parts) { $g.final[$p.base] = & $asObjects $p.rows }
+    foreach ($v in $g.toCheck) { $g.final[$v.base] = & $asObjects $v.after }
+    $g.checking = $true
+    foreach ($v in $g.toCheck) {
+        $val = Invoke-PimManagerCommitValidationGate -Base $v.base -AfterRows $g.final[$v.base] -Diff $v.diff
+        if ($val.allowed) { continue }
+        Write-PimManagerAuditEvent -Action 'commit.validation' -Target $v.base -Result 'denied' -After ([ordered]@{ errors = @($val.body.errors).Count })
+        & $refuse $v.base ([int]$val.status) $val.body
+        return
+    }
+    $says = Get-PimManagerSaveWaitAnswer -Wait $script:PimSaveWait   # WAIT-WHOLE-SAVE-1
+    if ($says) { & $refuse $says.base ([int]$says.status) $says.body; return }
+    $saveParts = $g.parts.ToArray()
+    if (-not $saveParts.Count) { $g.saved = $true; $script:PimRowsOfThisSave = $null; return }
+    $mark = @{ base = "$($saveParts[0].base)" }
+    try {
+        $usedYes = New-PimManagerSaveWaitStep -Wait $script:PimSaveWait -Also @($saveParts | ForEach-Object { $_.uses })
+        # what goes to the database is handed over as data: a script block of one list would find the names of another
+        [void](Invoke-PimCommitTransaction -Snapshot $saveParts[0].snapshot -SaveSnapshotScript { foreach ($savePart in $saveParts) { Save-PimSqlBackupSnapshot -ConnectionString $script:PimSqlCs -Snapshot $savePart.snapshot } } -ApplyScript {
+                $null = Invoke-PimSqlTogether -ConnectionString $script:PimSqlCs -Parts @({
+                        param($saveConnection, $saveTx)
+                        foreach ($savePart in $saveParts) {
+                            $mark.base = "$($savePart.base)"
+                            $letGoToo = if (@($savePart.letGo).Count -or $savePart.goLine -or $savePart.owners) { {
+                                    param($Connection, $Transaction)
+                                    if (@($savePart.letGo).Count -or $savePart.goLine) { Invoke-PimStopManagingTx -Connection $Connection -Transaction $Transaction -Lists @($savePart.letGo) -Audit $savePart.goLine }
+                                    if ($savePart.owners) { Invoke-PimManagerOwnerRecordTx -Connection $Connection -Transaction $Transaction -Step $savePart.owners }
+                                } } else { $null }
+                            $journalBefore = if ($savePart.ctx) { Set-PimCommitJournalContext -Context $savePart.ctx } else { $null }
+                            try { $savePart.wrote = Set-PimSqlEntityRowsTransactional -ConnectionString $script:PimSqlCs -Entity $savePart.base -Base $savePart.base -Rows @($savePart.rows) -AllowEmpty -AlsoInTransaction $letGoToo -SeenRows @($savePart.seen) -Connection $saveConnection -Transaction $saveTx }
+                            finally { if ($savePart.ctx) { [void](Set-PimCommitJournalContext -Context $journalBefore) } }
+                        }
+                        if ($usedYes) { Invoke-PimManagerSaveWaitUsedTx -Connection $saveConnection -Transaction $saveTx -Step $usedYes }
+                    })
+            } -PruneScript { foreach ($savePart in $saveParts) { [void](Invoke-PimSqlBackupRetention -ConnectionString $script:PimSqlCs -Entity $savePart.base -Keep $script:PimBackupKeep) } })
+    } catch {
+        if (Test-PimSqlListChangedError -ErrorRecord $_) {
+            Write-PimManagerAuditEvent -Action 'commit.list-changed' -Target $mark.base -Result 'denied' -After ([ordered]@{ note = 'somebody else changed this list at the same moment; nothing was saved' })
+            & $refuse $mark.base 409 ([ordered]@{ ok = $false; base = $mark.base; conflict = $true; gate = 'concurrency'; error = "$($_.Exception.Message)" })
+            return
+        }
+        $unknown = [bool]$_.Exception.Data['PimCommitUnknown']
+        # the answer to the last step got lost: the history is written in the same transaction, so when it is there, all of it is saved
+        $j = if ($unknown) { Get-PimManagerCommitJournalSummary -Id $g.id } else { $null }
+        if (-not ($j -and $j.rows -gt 0)) {
+            if ($unknown) { Write-PimManagerSaveUnknown -Target (@($saveParts | ForEach-Object { $_.base }) -join ', ') -Id $g.id -Why "$($_.Exception.Message)" }
+            & $refuse $mark.base 500 ([ordered]@{ ok = $false; base = $mark.base; outcomeUnknown = $unknown; error = "$($_.Exception.Message)" })
+            return
+        }
+    }
+    $notThere = Get-PimManagerSaveNotThere -Id $g.id
+    if ($notThere) { Write-PimManagerSaveUnknown -Target (@($saveParts | ForEach-Object { $_.base }) -join ', ') -Id $g.id -Why $notThere }
+    if ($notThere) { Complete-PimManagerSaveWait -Wait $script:PimSaveWait -Result 'unknown' }
+    Complete-PimManagerUsedApprovals -Step $usedYes -Result $(if ($notThere) { 'unknown' } else { 'ok' })
+    if ($notThere) { & $refuse $mark.base 503 ([ordered]@{ ok = $false; base = $mark.base; outcomeUnknown = $true; error = $notThere }); return }
+    foreach ($p in $saveParts) {
+        $w = $p.wrote; $res = [ordered]@{ ok = $true; snapshotId = "$($p.snapshot.id)"; entity = "$($p.base)"; applied = $true; rowsAffected = [int]$w.rowCount; error = $null }
+        foreach ($n in 'written', 'removed', 'commands', 'batches', 'roundTrips') { $res[$n] = [int]$w.$n }
+        $p.result = [pscustomobject]$res
+    }
+    $g.saved = $true; $script:PimRowsOfThisSave = $null
+    Complete-PimManagerSaveWait -Wait $script:PimSaveWait
+}
+
+function Invoke-PimManagerCommitTogether {
+    <#
+      POST /api/commit { clientCommitId; lists: [ { base; and what PUT /api/csv/<base> takes } ] }. All lists are saved, or none:
+        200 { ok; together; commitId; lists: [ { base; httpStatus; the answer of that list } ] }   everything is saved
+        otherwise the answer of the first list that was refused, with its base: nothing is saved.
+      The same id sent again gets the same answer and saves nothing a second time.
+    #>
+    param([Parameter(Mandatory)]$Response, [AllowNull()]$Body)
+    $bad = { param([int]$s, [string]$t) Write-JsonResponse -Response $Response -Status $s -Body ([ordered]@{ ok = $false; error = "$t Nothing was saved." }); $s }
+    $id = Get-PimManagerClientCommitId -PutBody $Body
+    if (-not $id) { return (& $bad 400 'This save has no id (clientCommitId).') }
+    $sent = @(@(if ($Body.PSObject.Properties['lists']) { $Body.lists }) | Where-Object { $null -ne $_ })
+    if (-not $sent.Count) { return (& $bad 400 'This save holds no lists.') }
+    $lists = New-Object System.Collections.Generic.List[object]; $seenBases = @{}
+    foreach ($s in $sent) {
+        $spec = if ("$($s.base)" -match '^[\w\.-]+$') { Get-PimCsvSpec -BaseName "$($s.base)" } else { $null }
+        if (-not $spec) { return (& $bad 404 "There is no list '$($s.base)'.") }
+        $b = "$($spec.base)"
+        if ($seenBases.ContainsKey($b)) { return (& $bad 400 "The list '$b' is in this save twice.") }
+        $seenBases[$b] = $true
+        $s | Add-Member -NotePropertyName clientCommitId -NotePropertyValue $id -Force
+        $lists.Add(@{ base = $b; spec = $spec; body = (Remove-PimManagerStandingNote -Body $s); status = 0; text = '' })
+    }
+    $names = @($seenBases.Keys | Sort-Object) -join ','
+    $known = Get-PimManagerCommitOutcome -Id $id
+    if (Test-PimManagerCommitOutcomeReplayable -Known $known -Base $names) {
+        Copy-PimManagerCapturedResponse -Response $Response -Status ([int]$known.status) -BodyText "$($known.bodyText)"
+        return [int]$known.status
+    }
+    # not in this process's memory (a restart, another copy of the program) but in the history: it was saved, all of it
+    $past = Get-PimManagerCommitJournalSummary -Id $id
+    if ($past -and $past.rows -gt 0) {
+        $notThere = Get-PimManagerSaveNotThere -Id $id
+        if ($notThere) { Write-JsonResponse -Response $Response -Status 503 -Body ([ordered]@{ ok = $false; together = $true; base = "$($lists[0].base)"; outcomeUnknown = $true; error = $notThere }); return 503 }
+        $was = @(foreach ($l in $lists) {
+                $one = Get-PimManagerCommitJournalSummary -Id $id -Base $l.base
+                [ordered]@{ httpStatus = 200; ok = $true; base = $l.base; alreadyCommitted = $true; commitId = $id; adds = [int]$one.adds; removes = [int]$one.removes; modifies = [int]$one.modifies }
+            })
+        Write-JsonResponse -Response $Response -Status 200 -Body ([ordered]@{ ok = $true; together = $true; alreadyCommitted = $true; commitId = $id; lists = $was })
+        return 200
+    }
+    Set-PimManagerCommitOutcome -Id $id -Base $names -State 'running'
+    $g = @{ id = $id; lists = @(); next = 0; saved = $false; refusal = $null; checking = $false; report = $null; final = @{}; wake = ''
+        parts = [System.Collections.Generic.List[object]]::new(); toCheck = [System.Collections.Generic.List[object]]::new() }
+    $status = 500
+    try {
+        $g.lists = @(Get-PimManagerCommitTogetherOrder -Lists $lists.ToArray())
+        $script:PimSaveWait = New-PimManagerSaveWait -Lists $lists.ToArray()
+        $script:PimRowsOfThisSave = @{}; $script:PimCommitTogether = $g
+        Invoke-PimManagerCommitTogetherNext
+    } catch {
+        if (-not $g.saved) { $g.refusal = @{ base = "$($lists[0].base)"; status = 500; text = ([ordered]@{ ok = $false; error = "$($_.Exception.Message) Nothing was saved." } | ConvertTo-Json -Compress) } }
+        else { Write-Warning "  [commit] everything was saved, but a step after the save failed: $($_.Exception.Message)" }
+    } finally { $script:PimCommitTogether = $null; $script:PimRowsOfThisSave = $null; $script:PimSaveWait = $null }
+    if ($g.saved) {
+        # only now, when every list is saved and has finished its own work
+        if ($g.wake) { try { [void](Start-PimManagerTickNow -Reason "$($g.wake)") } catch { } }
+        $status = 200
+        $text = '{"ok":true,"together":true,"commitId":"' + $id + '","lists":[' + (@($g.lists | ForEach-Object { '{"httpStatus":' + [int]$_.status + ',' + "$($_.text)".Substring(1) }) -join ',') + ']}'
+    } else {
+        $status = [int]$g.refusal.status; $text = "$($g.refusal.text)"
+        $has = $false; try { $has = [bool]("$(($text | ConvertFrom-Json).base)".Trim()) } catch { $has = $false }
+        $text = '{"together":true,' + $(if ($has) { '' } else { '"base":' + (ConvertTo-Json -InputObject "$($g.refusal.base)" -Compress) + ',' }) + $text.Substring(1)
+    }
+    Set-PimManagerCommitOutcome -Id $id -Base $names -State 'done' -Status $status -BodyText $text
+    Copy-PimManagerCapturedResponse -Response $Response -Status $status -BodyText $text
+    return $status
+}
+
+function Get-PimManagerOldPageCommitText {
+    <#
+      A page from before ONE-SAVE-1 still saves list by list. With changes waiting in more than one list it would save half when a
+      later list is refused, so it is told to reload; with one list it goes on as before. '' = go on.
+    #>
+    param([Parameter(Mandatory)][string]$Base, [AllowNull()]$Body)
+    if (-not (Get-PimManagerClientCommitId -PutBody $Body)) { return '' }   # not the page
+    if ($Body.PSObject.Properties['wholeCommit'] -and $Body.wholeCommit) { return '' }
+    $doc = $null
+    try { $doc = (Read-PimSharedPendingStore -ConnectionString $script:PimSqlCs).doc } catch { return '' }   # the save itself refuses then
+    $others = @(@($doc.bases.Keys) | Where-Object { "$_" -ne $Base -and @($doc.bases[$_].changes).Count })
+    if (-not $others.Count) { return '' }
+    return 'This page is from before the last update. Nothing was saved. Reload the page and commit again: your prepared changes are kept.'
 }
 
 # ---- R9-10 (3.1.111; Invardia 2026-12-24: "a library that did not load must be reported as a FAULT in the log and on the page,
@@ -10854,6 +11514,32 @@ function Get-PimManagerFilterSettings {
     return @{ value = $arr; seeded = $seeded }
 }
 
+function Get-PimManagerDepartmentsEverListed {
+    # KEEP-NEWER-1: the names (lower case) of every department that was on the list at some time, from the change journal, which nothing is
+    # ever removed from. THROWS when it can't be read: then nobody knows whether a department was taken away or never was on the list.
+    $m = @{}
+    try {
+        foreach ($r in @(Invoke-PimSqlQuery -ConnectionString (Get-PimManagerStoreCs) -Sql @"
+SELECT DISTINCT n.V AS Name FROM pim.CommitJournal c
+CROSS APPLY (VALUES (CASE WHEN ISJSON(c.BeforeJson) = 1 THEN c.BeforeJson END), (CASE WHEN ISJSON(c.AfterJson) = 1 THEN c.AfterJson END)) j(J)
+CROSS APPLY (VALUES (JSON_VALUE(j.J, '$.Department')), (JSON_VALUE(j.J, '$.DepartmentName')), (JSON_VALUE(j.J, '$.Name'))) n(V)
+WHERE c.Entity = 'PIM-Definitions-Departments' AND n.V IS NOT NULL
+"@)) { if ($null -ne $r -and "$($r.Name)".Trim()) { $m["$($r.Name)".Trim().ToLowerInvariant()] = $true } }
+    } catch { throw "it could not be read which departments were taken away earlier: $($_.Exception.Message)" }
+    return $m
+}
+
+function Get-PimManagerDepartmentLineText {
+    # PURE. What one line of the departments says: its owners as a|b, or with -Name the name of the department ('' = nothing).
+    param([AllowNull()][object]$Row, [switch]$Name)
+    $m = ConvertTo-PimFieldMap $Row
+    foreach ($k in $(if ($Name) { 'Department', 'DepartmentName', 'Name' } else { 'Owners', 'DeptOwner', 'DepartmentOwner', 'ManagerEmail' })) {
+        $v = "$($m[$k])".Trim(); if (-not $v) { continue }
+        return $(if ($Name) { $v } else { @($v -split '[|;,]' | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join '|' })
+    }
+    return ''
+}
+
 function Get-PimManagerDepartments {
     <#
       Departments(+owners). Optional -- empty is allowed (no auto-seed). Each:
@@ -10871,28 +11557,45 @@ function Get-PimManagerDepartments {
       sync. The setting is read ONLY as a fallback, so an existing store whose departments live
       there keeps working until they are reconciled.
 
+      ONE TRUTH (KEEP-NEWER-1): a department that was ever on the list and isn't there now was taken away, and the setting never brings it
+      back. The change journal says which ones were on the list. Only a department that never was on the list still counts from the
+      setting, until the next save writes it into the list (Save-PimManagerDepartments, -All) and empties the setting.
+      A list or a journal that can't be read is an error here, never "no departments".
+
       🪤 THE MERGE IS NOT SYMMETRIC, AND THAT IS DELIBERATE. Where both stores describe the same
       department, the ENTITY wins -- silently preferring the setting would re-route approvals for
       privileged access to whatever an older screen happened to save. A setting-only department is
       surfaced (so nothing disappears from the approval workflow the day this ships) and marked with
       its source, so the reconciliation can be seen rather than guessed at.
+      -Rows: the lines of the list as the caller already read them (KEEP-NEWER-1: a save is decided on the very lines it was read from).
+
+      DEPT-ONE-LINE-1: owners, contact and notes come from ONE line (Sort-PimDepartmentLines), the line that a save writes. When the lines
+      name different owners the department carries ownerLines[] { owners; line }, and the page asks which one is right.
     #>
+    param([AllowEmptyCollection()][object[]]$Rows)
     $byName = [ordered]@{}
 
     # 1. The entity -- authoritative.
     try {
-        foreach ($r in @((Read-PimRows -BaseName 'PIM-Definitions-Departments' -NoScope).rows)) {
+        $listed = @(if ($PSBoundParameters.ContainsKey('Rows')) { $Rows } else { (Read-PimRows -BaseName 'PIM-Definitions-Departments' -NoScope).rows })
+        $counts = @{}; $said = @{}
+        foreach ($r in @(Sort-PimDepartmentLines -Rows $listed)) {
+            $n = Get-PimManagerDepartmentLineText -Row $r -Name; if (-not $n) { continue }
+            $k = $n.ToLowerInvariant(); $counts[$k] = $r
+            $w = Get-PimManagerDepartmentLineText -Row $r; if (-not $w) { continue }
+            if (-not $said.ContainsKey($k)) { $said[$k] = [ordered]@{} }
+            $wk = (@($w -split '\|' | Sort-Object) -join '|').ToLowerInvariant()
+            if (-not $said[$k].Contains($wk)) { $said[$k][$wk] = [ordered]@{ owners = ($w -replace '\|', '; '); line = @() } }
+            $said[$k][$wk].line += $(if ("$($r.GroupTag)".Trim()) { "$(if ("$($r.GroupName)".Trim()) { $r.GroupName } else { $r.GroupTag })".Trim() } else { 'its own line' })
+        }
+        foreach ($r in $listed) {
             $n = ''
             foreach ($k in @('Department','DepartmentName','Name')) {
                 $v = "$($r.$k)".Trim(); if ($v) { $n = $v; break }
             }
             if (-not $n) { continue }
-            $ownRaw = ''
-            foreach ($k in @('Owners','DeptOwner','DepartmentOwner','ManagerEmail')) {
-                $v = "$($r.$k)".Trim(); if ($v) { $ownRaw = $v; break }
-            }
             # Owners are pipe-joined per the Manager UX; ; and , accepted for safety (Split-PimOwners).
-            $owners = @($ownRaw -split '[|;,]' | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+            $c = $counts[$n.ToLowerInvariant()]; $owners = @((Get-PimManagerDepartmentLineText -Row $c) -split '\|' | Where-Object { $_ })
             # RFA-MODE-GUI-1: the department's RFA mode -- the first row of the department that carries one (the engine's
             # Get-PimRfaDepartmentIndex rule: one department can have several rows)
             $__rfa = "$($r.RfaMode)".Trim()
@@ -10903,24 +11606,23 @@ function Get-PimManagerDepartments {
             if ($__prev -and "$($__prev.rfaDurations)".Trim()) { $__dur = "$($__prev.rfaDurations)" }
             $byName[$n.ToLowerInvariant()] = [ordered]@{
                 name = $n; owners = $owners
-                contact = "$($r.Contact)".Trim(); notes = "$($r.Notes)".Trim(); rfaMode = $__rfa; rfaDurations = $__dur; source = 'entity'
+                contact = "$($c.Contact)".Trim(); notes = "$($c.Notes)".Trim(); rfaMode = $__rfa; rfaDurations = $__dur; source = 'entity'
             }
+            $two = $said[$n.ToLowerInvariant()]
+            if ($two -and $two.Count -gt 1) { $byName[$n.ToLowerInvariant()]['ownerLines'] = @($two.Values | ForEach-Object { [ordered]@{ owners = $_.owners; line = ($_.line -join ', ') } }) }
         }
     } catch {
-        # 🪤 A FAILED READ IS NOT AN EMPTY SET. Falling through to the setting on an unreadable
-        # entity would quietly hand approvals back to the stale store -- the swallow this whole
-        # audit exists to end. Say so and let the setting fill in, marked as degraded.
-        Write-Warning "  [departments] the entity PIM-Definitions-Departments could not be read ($($_.Exception.Message)) -- falling back to the 'Departments' setting."
+        # 🪤 A FAILED READ IS NOT AN EMPTY SET. The setting holds an older list, or none at all: it never stands in for one that can't be read.
+        throw "the departments could not be read: $($_.Exception.Message)"
     }
 
     # 2. The setting -- fallback only, and never overrides an entity row.
-    $stored = Get-PimManagerSetting -Name 'Departments'
-    foreach ($d in @($stored)) {
-        if ($null -eq $d) { continue }
-        $n = "$($d.name)".Trim(); if (-not $n) { $n = "$($d.Name)".Trim() }
-        if (-not $n) { continue }
+    $stored = @(Get-PimManagerSetting -Name 'Departments' | Where-Object { $null -ne $_ -and "$($_.name)".Trim() -and -not $byName.Contains("$($_.name)".Trim().ToLowerInvariant()) })   # the entity wins
+    $wasListed = if ($stored.Count) { Get-PimManagerDepartmentsEverListed } else { @{} }
+    foreach ($d in $stored) {
+        $n = "$($d.name)".Trim()
         $k = $n.ToLowerInvariant()
-        if ($byName.Contains($k)) { continue }   # the entity wins
+        if ($wasListed.ContainsKey($k)) { continue }   # it was on the list and was taken away there
         $byName[$k] = [ordered]@{
             name = $n; owners = @($d.owners | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
             contact = "$($d.contact)".Trim(); notes = "$($d.notes)".Trim(); source = 'setting'
@@ -10962,12 +11664,17 @@ function Merge-PimManagerDepartmentRows {
           Settings list is the full list; removing one there deletes it). A renamed-from row is always dropped;
         * a row that has no department name at all is never touched (the Settings screen cannot see it).
       Matching is case-insensitive on Department / DepartmentName / Name, like Get-PimManagerDepartments.
+      DEPT-ONE-LINE-1: a department on more than one line is written on the line the page read it from (Sort-PimDepartmentLines). Another
+      owner, or one that was chosen between two (OwnersAll), also goes to its other lines that name an owner, so that no older owner
+      stays behind. A department that is taken away or renamed: its own line, as before, and its groups stay.
     #>
     param(
         [AllowEmptyCollection()][object[]]$Current = @(),
         [AllowEmptyCollection()][object[]]$Departments = @(),
         [switch]$PreserveMissing,
-        [AllowEmptyCollection()][object[]]$Renames = @()
+        [AllowEmptyCollection()][object[]]$Renames = @(),
+        # with -PreserveMissing: the departments that are taken away on purpose
+        [AllowEmptyCollection()][string[]]$Removed = @()
     )
     $nameOf = {
         param($r)
@@ -10991,10 +11698,25 @@ function Merge-PimManagerDepartmentRows {
     foreach ($r in @($Current)) {
         if ($null -eq $r) { continue }
         $n = & $nameOf $r
-        if (-not $n) { $unnamed.Add($r); continue }
+        if (-not $n) { continue }
         $k = $n.ToLowerInvariant()
-        if (-not $byName.Contains($k)) { $byName[$k] = $r } else { $unnamed.Add($r) }   # a duplicate name is kept as-is
+        if (-not $byName.Contains($k)) { $byName[$k] = $r }
     }
+    $written = @{}; foreach ($d in @($Departments)) { if ($null -ne $d) { $n = & $nameOf $d; if ($n) { $written[$n.ToLowerInvariant()] = $true } } }
+    $ownLine = @{}
+    foreach ($r in @(Sort-PimDepartmentLines -Rows $Current)) {
+        $n = & $nameOf $r; if (-not $n) { continue }
+        $k = $n.ToLowerInvariant()
+        if ($written.ContainsKey($k)) { $byName[$k] = $r }                                  # the line that counts
+        elseif (-not $ownLine.ContainsKey($k) -and -not "$((ConvertTo-PimFieldMap $r)['GroupTag'])".Trim()) { $byName[$k] = $r; $ownLine[$k] = $true }
+    }
+    foreach ($r in @($Current)) {   # every other line is kept as it is
+        if ($null -eq $r) { continue }
+        $n = & $nameOf $r
+        if (-not $n -or -not [object]::ReferenceEquals($byName[$n.ToLowerInvariant()], $r)) { $unnamed.Add($r) }
+    }
+    $sameOwners = { param($a, $b) (@("$a" -split '[|;,]' | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Sort-Object) -join '|') -ieq (@("$b" -split '[|;,]' | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Sort-Object) -join '|') }
+    $ownersBy = @{}   # department (lower case) -> the owners that go to its other lines too
     $renameFrom = @{}
     foreach ($rn in @($Renames)) {
         if ($null -eq $rn) { continue }
@@ -11020,6 +11742,7 @@ function Merge-PimManagerDepartmentRows {
             elseif ($d.PSObject.Properties[$f]) { $v = "$($d.PSObject.Properties[$f].Value)" }
             $row[$f] = $v
         }
+        if ($null -ne $baseRow -and ((ConvertTo-PimFieldMap $d)['OwnersAll'] -or -not (& $sameOwners $row['Owners'] (Get-PimManagerDepartmentLineText -Row $baseRow)))) { $ownersBy[$k] = $row['Owners'] }
         # RFA-MODE-GUI-1: RfaMode only when the caller SENT it (an older page / an import never wipes it). It is set on EVERY row
         # of this department (a department can have several rows; the engine takes the first one that carries a mode).
         foreach ($rf in @('RfaMode', 'RfaDurations')) {
@@ -11036,6 +11759,7 @@ function Merge-PimManagerDepartmentRows {
     }
     $renamedAway = @{}
     foreach ($t in @($renameFrom.Keys)) { $renamedAway[$renameFrom[$t]] = $true }
+    foreach ($t in @($Removed)) { if ("$t".Trim()) { $renamedAway["$t".Trim().ToLowerInvariant()] = $true } }
     if ($PreserveMissing) {
         foreach ($k in @($byName.Keys)) {
             if ($used.ContainsKey($k) -or $renamedAway.ContainsKey($k)) { continue }
@@ -11045,10 +11769,312 @@ function Merge-PimManagerDepartmentRows {
     foreach ($u in $unnamed) {
         # RFA-MODE-GUI-1: a second row of a department whose RFA mode was just set carries the same mode
         $un = & $nameOf $u
+        if ($un -and $ownersBy.ContainsKey($un.ToLowerInvariant()) -and (Get-PimManagerDepartmentLineText -Row $u)) { $uo = & $toOrdered $u; $uo['Owners'] = $ownersBy[$un.ToLowerInvariant()]; $u = [pscustomobject]$uo }
         if ($un -and $rfaByName.ContainsKey($un.ToLowerInvariant())) { $uo = & $toOrdered $u; foreach ($rk in @($rfaByName[$un.ToLowerInvariant()].Keys)) { $uo[$rk] = $rfaByName[$un.ToLowerInvariant()][$rk] }; $out.Add([pscustomobject]$uo); continue }
         $out.Add($u)
     }
     return ,($out.ToArray())
+}
+
+function Get-PimManagerNewerText {
+    # the fields that were changed by somebody else, in one sentence for the person
+    param([AllowEmptyCollection()][object[]]$Items = @())
+    $t = @(@($Items) | Select-Object -First 5 | ForEach-Object {
+        "$($_.key), $($_.field): you read '$($_.was)', it is now '$($_.now)'$(if ("$($_.by)") { " (changed by $($_.by)$(if ("$($_.at)") { ", $($_.at)" }))" }), you want '$($_.yours)'"
+    }) -join '; '
+    return "$t$(if (@($Items).Count -gt 5) { "; and $(@($Items).Count - 5) more" })."
+}
+
+function Get-PimManagerFormFieldState {
+    <#
+      PURE (KEEP-NEWER-1). What a form with a route of its own may do with ONE field. -Read: the fields as the page had read them, as the
+      request says it. 'same' = the line says it already; 'keep' = the person did not change it, what is stored stays; 'write' = it may be
+      written; 'newer' = somebody else changed it after it was read; 'not-read' = the request does not say what it had read.
+    #>
+    param([AllowNull()][object]$Read, [Parameter(Mandatory)][string]$Name, [AllowEmptyString()][string]$Yours = '', [AllowEmptyString()][string]$Now = '')
+    if ($Yours.Trim() -ceq $Now.Trim()) { return 'same' }
+    $p = if ($null -ne $Read) { $Read.PSObject.Properties[$Name] } else { $null }
+    if ($null -eq $p) { return 'not-read' }
+    $was = "$($p.Value)".Trim()
+    if ($was -ceq $Yours.Trim()) { return 'keep' }
+    if ($was -cne $Now.Trim()) { return 'newer' }
+    return 'write'
+}
+
+function Get-PimManagerFormRefusal {
+    <#
+      PURE (KEEP-NEWER-1). The answer when a form would put an older value over a newer one: both values, who changed it, and nothing is saved.
+      -Items: { key; field; was; yours; now; why } and, when known, by / at. One with why = 'not-read' makes it "reload the page first".
+      -ReadField: the field of the request in which a program says what it had read. It is in the answer as 'readField'.
+    #>
+    param([Parameter(Mandatory)][object[]]$Items, [string]$ReadField = 'read')
+    $old = @($Items | Where-Object { "$($_.why)" -eq 'not-read' }).Count -gt 0
+    $text = if ($old) { 'Nothing was saved: this page was opened before the last update, or the request does not say what it had read, so an older value could take the place of a newer one. Reload the page and make your change again.' + " A program sends '$ReadField' too: what it had read before the change." }
+            else { "Nothing was saved: somebody else changed the same field after you read it. $(Get-PimManagerNewerText -Items $Items) Reload the page, look at the new value, and change it again if that is still right." }
+    return [ordered]@{ ok = $false; changed = 0; gate = 'newer-change'; reload = $old; readField = $ReadField; fields = @($Items); error = $text }
+}
+
+function Resolve-PimManagerAccessChanges {
+    <#
+      PURE (KEEP-NEWER-1). The whole table of who may use PIM Manager, as a page sends it, turned into only what the person changed in it.
+      -Now: who has which role now; -Wanted: the table as sent; -Read: the table as it was read. A person the sender did not touch keeps the
+      role of now, also when it was given or taken away meanwhile. -NoRead: the sender doesn't say what it had read; then nothing may differ.
+      Returns @{ conflicts[]; changes[] { identity; role; remove } }.
+    #>
+    param([AllowEmptyCollection()][object[]]$Now = @(), [AllowEmptyCollection()][object[]]$Wanted = @(), [AllowEmptyCollection()][object[]]$Read = @(), [switch]$NoRead)
+    $index = { param($list) $m = [ordered]@{}; foreach ($e in @($list)) { if ($null -eq $e) { continue }; $n = "$($e.identity)".Trim(); if ($n) { $m[$n.ToLowerInvariant()] = @{ identity = $n; role = "$($e.role)".Trim(); by = "$($e.grantedBy)".Trim() } } }; return $m }
+    $nowBy = & $index $Now; $wantBy = & $index $Wanted; $readBy = & $index $Read
+    $conflicts = [System.Collections.Generic.List[object]]::new(); $changes = [System.Collections.Generic.List[object]]::new()
+    foreach ($k in @(@($nowBy.Keys) + @($wantBy.Keys) + @($readBy.Keys) | Sort-Object -Unique)) {
+        $role = { param($m) $(if ($m.Contains($k)) { $m[$k].role } else { '(no access)' }) }
+        $is = & $role $nowBy; $yours = & $role $wantBy; $was = & $role $readBy
+        if ($yours -ieq $is) { continue }
+        $name = $(if ($wantBy.Contains($k)) { $wantBy[$k].identity } elseif ($nowBy.Contains($k)) { $nowBy[$k].identity } else { $readBy[$k].identity })
+        if (-not $NoRead -and $was -ieq $yours) { continue }
+        if ($NoRead -or $was -ine $is) {
+            $c = [ordered]@{ key = $name; field = 'role'; was = $(if ($NoRead) { '' } else { $was }); yours = $yours; now = $is; why = $(if ($NoRead) { 'not-read' } else { 'changed' }) }
+            if ($nowBy.Contains($k) -and $nowBy[$k].by) { $c['by'] = $nowBy[$k].by }
+            $conflicts.Add($c); continue
+        }
+        $changes.Add([pscustomobject]@{ identity = $name; role = $(if ($wantBy.Contains($k)) { $yours } else { $is }); remove = (-not $wantBy.Contains($k)) })
+    }
+    return @{ conflicts = @($conflicts.ToArray()); changes = @($changes.ToArray()) }
+}
+
+function Add-PimManagerWhoEditedAdmin {
+    # who changed this administrator last: the change journal, and for a save of a form (there it says 'system') the audit log of that same moment.
+    param([Parameter(Mandatory)][object]$Row, [AllowEmptyCollection()][object[]]$Items = @())
+    $shown = @($Items | ForEach-Object { $_.key }); $key = "$(Get-PimStoreRowKey -Base 'Account-Definitions-Admins' -Row $Row)"
+    foreach ($i in @($Items)) { $i['key'] = $key }
+    [void](Add-PimManagerWhoChanged -Base 'Account-Definitions-Admins' -Items $Items)
+    $by = "$($Items[0]['by'])"; $at = "$($Items[0]['at'])" -replace ' UTC$', ''
+    if ($at -and (-not $by -or $by -ieq 'system')) {
+        $log = @([ordered]@{}); foreach ($i in @($Items)) { $i.Remove('by') }
+        [void](Add-PimManagerWhoSaved -Actions 'admin.modify', 'owner.extend' -Target "$($Row.UserPrincipalName)".Trim(), "$($Row.UserName)".Trim() -Items $log)
+        $near = $false; try { $near = [Math]::Abs(([datetime]::ParseExact(("$($log[0]['at'])" -replace ' UTC$', ''), 'yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) - [datetime]::ParseExact($at, 'yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)).TotalMinutes) -le 1 } catch { $near = $false }
+        if ($near) { foreach ($i in @($Items)) { $i['by'] = "$($log[0]['by'])" } }
+    }
+    for ($n = 0; $n -lt @($Items).Count; $n++) { $Items[$n]['key'] = $shown[$n] }
+    return @($Items)
+}
+
+function Add-PimManagerWhoSaved {
+    # who saved this last and when, from the audit log, for what is not a line of a list. Not found or not readable = left out, never an error.
+    param([Parameter(Mandatory)][string[]]$Actions, [string[]]$Target = @(), [AllowEmptyCollection()][object[]]$Items = @())
+    try {
+        if ($script:PimSqlCs -and @($Items).Count) {
+            $last = @(Get-PimSqlAuditEvents -ConnectionString $script:PimSqlCs -Actions $Actions -Top 200 -NoPayload | Where-Object { $_.result -eq 'ok' -and (-not $Target.Count -or $Target -contains "$($_.target)") }) | Select-Object -First 1
+            if ($last) { foreach ($i in @($Items)) { $i['by'] = "$($last.actor)"; $i['at'] = "$($last.ts)".Substring(0, 16).Replace('T', ' ') + ' UTC' } }
+        }
+    } catch { Write-Warning "  [changes] who saved this last could not be read: $($_.Exception.Message)" }
+    return @($Items)
+}
+
+function Add-PimManagerWhoChanged {
+    # who changed these lines last and when, from the change journal, on each item as by / at. Not found or not readable = left out, never an error.
+    param([Parameter(Mandatory)][string]$Base, [AllowEmptyCollection()][object[]]$Items = @())
+    try {
+        if ($script:PimSqlCs -and @($Items).Count) {
+            $h = Get-PimCommitJournalKeyHistory -ConnectionString $script:PimSqlCs -Refs @($Items | ForEach-Object { "$($_.key)" } | Sort-Object -Unique | ForEach-Object { @{ entity = $Base; key = $_ } })
+            foreach ($i in @($Items)) {
+                $last = @($h["$Base|$($i.key)".ToLowerInvariant()]) | Where-Object { $null -ne $_ } | Select-Object -Last 1
+                if (-not $last) { continue }
+                $at = $last.CommittedUtc
+                $i['by'] = "$($last.InitiatedBy)"
+                $i['at'] = $(if ($at -is [datetime]) { $at.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } else { "$at" })
+            }
+        }
+    } catch { Write-Warning "  [changes] who changed the line last could not be read: $($_.Exception.Message)" }
+    return @($Items)
+}
+
+function Resolve-PimManagerDepartmentChanges {
+    <#
+      PURE (KEEP-NEWER-1). What a save of departments may write. -Now: the departments as they are stored (Get-PimManagerDepartments).
+      -Wanted: what the page sends, with only the fields that were changed. -Read: those departments as the page had read them.
+      -Removed: names taken away. A field that somebody else changed since it was read is a conflict and then nothing is saved.
+      -NoRead: the caller doesn't say what it had read (a page from before the update). Then -Wanted is the whole list: new
+      departments are taken, and anything that would change or take away one that is there is refused. -EverListed: the names (lower
+      case) that were on the list at some time: with -NoRead one of those that isn't there now was taken away, and doesn't come back.
+      Returns @{ conflicts[] { key; field; was; yours; now; why }; changed[]; removed[]; full[] }: changed = the departments to
+      write, whole; full = every department after the save.
+    #>
+    param([AllowEmptyCollection()][object[]]$Now = @(), [AllowEmptyCollection()][object[]]$Wanted = @(), [AllowEmptyCollection()][object[]]$Read = @(),
+          [AllowEmptyCollection()][string[]]$Removed = @(), [switch]$NoRead, [AllowEmptyCollection()][string[]]$EverListed = @())
+    $fields = 'owners', 'contact', 'notes', 'rfaMode', 'rfaDurations'
+    $text = {
+        param($f, $v)
+        switch ($f) {
+            'owners'       { return (@(@($v) | ForEach-Object { "$_" -split '[|;,]' } | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join '|') }
+            'rfaMode'      { $m = "$v".Trim(); return $(if ($m) { $m } else { 'Approval' }) }   # no mode set IS Approval
+            'rfaDurations' { return (@("$v" -split '[|;, ]' | Where-Object { "$_".Trim() }) -join '|') }
+        }
+        return "$v".Trim()
+    }
+    $index = { param($list) $m = [ordered]@{}; foreach ($d in @($list)) { if ($null -eq $d) { continue }; $r = ConvertTo-PimFieldMap $d; $n = "$($r['name'])".Trim(); if ($n) { $m[$n.ToLowerInvariant()] = $r } }; return $m }
+    $nowBy = & $index $Now; $readBy = & $index $Read; $wantBy = & $index $Wanted
+    $gone = @(@($Removed) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ } | Sort-Object -Unique)
+    if ($NoRead) { $gone = @($nowBy.Keys | Where-Object { -not $wantBy.Contains($_) }) }
+    $conflicts = [System.Collections.Generic.List[object]]::new(); $changed = [System.Collections.Generic.List[object]]::new()
+    $clash = { param($name, $f, $was, $yours, $is, $why) $conflicts.Add([ordered]@{ key = $name; field = $f; was = $was; yours = $yours; now = $is; why = $why }) }
+    $whole = { param($r, [string[]]$more) $o = [ordered]@{ name = "$($r['name'])".Trim(); owners = @((& $text 'owners' $r['owners']) -split '\|' | Where-Object { $_ }); contact = "$($r['contact'])".Trim(); notes = "$($r['notes'])".Trim() }
+        foreach ($f in $more) { $o[$f] = "$($r[$f])".Trim() }; [pscustomobject]$o }
+    # DEPT-ONE-LINE-1: the different owners that the lines of a department name, as one text ('' = they agree)
+    $lines = { param($r) if ($null -eq $r) { return '' }; (@($r['ownerLines'] | Where-Object { $null -ne $_ } | ForEach-Object { "$((ConvertTo-PimFieldMap $_)['owners'])".Trim().ToLowerInvariant() } | Sort-Object) -join ' / ') }
+    $full = [ordered]@{}; foreach ($k in $nowBy.Keys) { $full[$k] = & $whole $nowBy[$k] @('rfaMode', 'rfaDurations') }
+    foreach ($k in $wantBy.Keys) {
+        $w = $wantBy[$k]; $name = "$($w['name'])".Trim(); $is = $nowBy[$k]; $r = $readBy[$k]
+        $sent = @($fields | Where-Object { $w.ContainsKey($_) })
+        if (-not $r -and -not $is) {
+            if ($NoRead -and $EverListed -contains $k) { & $clash $name 'department' '' $name '(taken away)' 'not-read'; continue }
+            $new = & $whole $w @($sent | Where-Object { $_ -like 'rfa*' })
+            $changed.Add($new); $full[$k] = $new; continue
+        }
+        if (-not $is) { & $clash $name 'department' $name $name '' 'gone'; continue }
+        $after = @{} + $is; $set = @()
+        foreach ($f in $sent) {
+            $yours = & $text $f $w[$f]; $stored = & $text $f $is[$f]
+            $two = $(if ($f -eq 'owners') { & $lines $is }); $twoRead = $(if ($f -eq 'owners') { & $lines $r })
+            if ($two -and $r) {   # the person chose between them, and only between the ones that were shown
+                if ($two -cne $twoRead) { & $clash $name $f (& $text $f $r[$f]) $yours $two 'lines' } else { $after[$f] = $w[$f]; $set += $f, 'ownersAll' }
+                continue
+            }
+            if ($yours -ieq $stored -and ($f -notin 'contact', 'notes' -or $yours -ceq $stored)) { continue }
+            if (-not $r) { & $clash $name $f '' $yours $stored $(if ($NoRead) { 'not-read' } else { 'exists' }); continue }
+            $was = & $text $f $r[$f]
+            if ($yours -ceq $was -and -not $twoRead) { continue }   # not changed on the screen: what is stored stays
+            if ($was -ine $stored) { & $clash $name $f $was $yours $stored 'changed'; continue }
+            $after[$f] = $w[$f]; $set += $f
+        }
+        if ($r -and $name -cne "$($is['name'])".Trim() -and $name -cne "$($r['name'])".Trim()) { $after['name'] = $name; $set += 'name' }
+        if ($set.Count) { $one = & $whole $after @($set | Where-Object { $_ -like 'rfa*' }); if ($set -contains 'ownersAll') { $one | Add-Member -NotePropertyName ownersAll -NotePropertyValue $true }; $changed.Add($one); $full[$k] = & $whole $after @('rfaMode', 'rfaDurations') }
+    }
+    foreach ($k in $gone) {
+        if (-not $nowBy.Contains($k)) { continue }   # somebody else took it away already
+        $is = $nowBy[$k]; $r = $readBy[$k]; $name = "$($is['name'])"
+        if (-not $r) { & $clash $name 'department' '' '(taken away)' $name $(if ($NoRead) { 'not-read' } else { 'changed' }); continue }
+        foreach ($f in $fields) {
+            $was = & $text $f $r[$f]; $stored = & $text $f $is[$f]
+            if ($was -ine $stored) { & $clash $name $f $was '(taken away)' $stored 'changed' }
+        }
+        $full.Remove($k)
+    }
+    return @{ conflicts = @($conflicts.ToArray()); changed = @($changed.ToArray()); removed = @($gone | Where-Object { $nowBy.Contains($_) }); full = @($full.Values) }
+}
+
+function Get-PimManagerOwnerImportPlan {
+    <#
+      PURE (KEEP-NEWER-1). What an import of department owners (from Entra, or from a CSV file) may write. The owner that is there stays:
+      an empty field is filled, nothing is ever emptied, and another owner or another name is a DIFFERENCE that is written only when it
+      was ticked. -Now: the departments as stored. -Found: { name; owners; newName } as Entra or the file names them. -Take: the ids of
+      the ticked differences. An owner that is no sign-in name (Entra gives a display name or an id) is never taken: it is named in `left`.
+      `stamp` names everything the import would do: a save counts only for the list that was shown.
+      Returns @{ differences[] { id; department; field; now; wanted }; created; filled; changed; renamed; kept; left; stuck; stamp;
+      write[]; renames[] { from; to }; full[] }: write = the departments to save, full = every department after the save.
+    #>
+    param([AllowEmptyCollection()][object[]]$Now = @(), [AllowEmptyCollection()][object[]]$Found = @(), [AllowEmptyCollection()][string[]]$Take = @(),
+          [AllowEmptyCollection()][object[]]$Rows = @())   # -Rows: the lines of the list, for a department that stands on more than one
+    $people = { param($v) @(@($v) | ForEach-Object { "$_" -split '[|;,]' } | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Sort-Object -Unique) }
+    $nowBy = [ordered]@{}; foreach ($d in $Now) { if ($null -eq $d) { continue }; $m = ConvertTo-PimFieldMap $d; $n = "$($m['name'])".Trim(); if ($n) { $nowBy[$n.ToLowerInvariant()] = $m } }
+    $lines = [ordered]@{}; $left = [System.Collections.Generic.List[string]]::new()
+    foreach ($f in $Found) {
+        if ($null -eq $f) { continue }
+        $n = "$($f.name)".Trim(); $new = "$($f.newName)".Trim(); if (-not $n) { continue }
+        if ($new -and -not $nowBy.Contains($n.ToLowerInvariant())) { $n = $new; $new = '' }   # nothing to rename: the new name is the department
+        $k = $n.ToLowerInvariant()
+        if (-not $lines.Contains($k)) { $lines[$k] = @{ name = $n; owners = @(); newName = '' } }
+        $all = @(& $people $f.owners); $good = @($all | Where-Object { $_ -match '^[^@\s]+@[^@\s]+$' })
+        foreach ($x in $all) { if ($good -notcontains $x) { $left.Add("${n}: $x") } }
+        if ($good.Count) { $lines[$k].owners = $good }
+        if ($new) { $lines[$k].newName = $new }
+    }
+    $o = @{ differences = [System.Collections.Generic.List[object]]::new(); created = [System.Collections.Generic.List[object]]::new(); filled = [System.Collections.Generic.List[object]]::new()
+            changed = [System.Collections.Generic.List[object]]::new(); renamed = [System.Collections.Generic.List[object]]::new(); kept = [System.Collections.Generic.List[string]]::new()
+            stuck = [System.Collections.Generic.List[string]]::new(); write = [System.Collections.Generic.List[object]]::new(); renames = [System.Collections.Generic.List[object]]::new() }
+    $row = { param($m, $name, $owners) [pscustomobject][ordered]@{ name = "$name"; owners = @($owners); contact = "$($m['contact'])".Trim(); notes = "$($m['notes'])".Trim() } }
+    $full = [ordered]@{}
+    foreach ($k in $nowBy.Keys) { $r = & $row $nowBy[$k] "$($nowBy[$k]['name'])".Trim() @(& $people $nowBy[$k]['owners']); foreach ($x in 'rfaMode', 'rfaDurations') { $r | Add-Member -NotePropertyName $x -NotePropertyValue "$($nowBy[$k][$x])".Trim() }; $full[$k] = $r }
+    $targets = @{}; $owned = @{}
+    foreach ($r in $Rows) { if ($null -ne $r) { $m = ConvertTo-PimFieldMap $r; if ("$($m['Owners'])".Trim()) { $owned["$(if ("$($m['Department'])".Trim()) { $m['Department'] } else { $m['DepartmentName'] })".Trim().ToLowerInvariant()] = $true } } }
+    foreach ($k in $lines.Keys) {
+        $l = $lines[$k]; $is = $nowBy[$k]
+        if (-not $is) {
+            $r = & $row @{} $l.name $l.owners; $o.write.Add($r); $full[$k] = $r
+            $o.created.Add([ordered]@{ name = $l.name; owners = @($l.owners) }); continue
+        }
+        $name = "$($is['name'])".Trim(); $has = @(& $people $is['owners']); $owners = $has; $to = $name; $ownerStays = $true
+        if ($l.owners.Count -and @($is['ownerLines'] | Where-Object { $null -ne $_ }).Count -gt 1) { $o.stuck.Add("$name keeps its owners: its lines name different owners, so choose one in the table of departments first") }
+        elseif ($l.owners.Count -and -not $has.Count -and $owned[$k]) { $o.stuck.Add("$name stands on more than one line and one of them has an owner already") }
+        elseif ($l.owners.Count -and -not $has.Count) { $owners = @($l.owners); $ownerStays = $false; $o.filled.Add([ordered]@{ name = $name; owners = @($owners) }) }
+        elseif ($l.owners.Count -and ($has -join '|') -ine ($l.owners -join '|')) {
+            $o.differences.Add([ordered]@{ id = "owner|$k"; department = $name; field = 'owners'; now = ($has -join ', '); wanted = ($l.owners -join ', ') })
+            if ($Take -contains "owner|$k") { $owners = @($l.owners); $ownerStays = $false; $o.changed.Add([ordered]@{ name = $name; owners = @($owners); was = @($has) }) }
+        }
+        if ($ownerStays) { $o.kept.Add($name) }
+        if ($l.newName -and $l.newName -cne $name) {
+            $t = $l.newName.ToLowerInvariant()
+            if ($t -ne $k -and ($nowBy.Contains($t) -or $lines.Contains($t) -or $targets.ContainsKey($t))) { $o.stuck.Add("$name keeps its name: there is a department $($l.newName) already") }
+            else {
+                $targets[$t] = $true
+                $o.differences.Add([ordered]@{ id = "name|$k"; department = $name; field = 'name'; now = $name; wanted = $l.newName })
+                if ($Take -contains "name|$k") { $to = $l.newName; $o.renamed.Add([ordered]@{ from = $name; to = $to }); $o.renames.Add([pscustomobject]@{ from = $name; to = $to }) }
+            }
+        }
+        if (-not $ownerStays -or $to -cne $name) {
+            $o.write.Add((& $row $is $to $owners))
+            $full[$k].owners = @($owners); $full[$k].name = $to
+        }
+    }
+    $say = @($o.created | ForEach-Object { "new|$($_.name)|$($_.owners -join ',')" }) + @($o.filled | ForEach-Object { "fill|$($_.name)|$($_.owners -join ',')" }) + @($o.differences | ForEach-Object { "diff|$($_.id)|$($_.now)|$($_.wanted)" })
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $stamp = [Convert]::ToHexString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes((@($say | Sort-Object) -join "`n").ToLowerInvariant()))).ToLowerInvariant() } finally { $sha.Dispose() }
+    $out = @{ stamp = $stamp; full = @($full.Values); left = @($left.ToArray()) }
+    foreach ($k in @($o.Keys)) { $out[$k] = @($o[$k].ToArray()) }
+    return $out
+}
+
+function Get-PimManagerOwnerImportAsk {
+    # KEEP-NEWER-1: $null = this import may be saved now; else the answer (409) with the list to choose from, and nothing was saved. A list
+    # that is not the one the person saw is shown again. -Seen: the stamp of the list the person chose from ('' = nothing was shown yet).
+    param([Parameter(Mandatory)][hashtable]$Plan, [AllowEmptyString()][string]$Seen = '', [Parameter(Mandatory)][string]$From)
+    if ($Seen -and $Seen -ceq $Plan.stamp) { return $null }
+    if (-not $Seen -and -not @($Plan.differences).Count) { return $null }
+    $n = @($Plan.differences).Count
+    $why = if ($Seen) { 'a department was changed after the list was shown. Look at the list again.' }
+           else { "$n difference$(if ($n -ne 1) { 's' }) between PIM Manager and $From. What is in PIM Manager stays, unless you choose the other value. An older page doesn't show the list: reload it first." }
+    return [ordered]@{ ok = $false; gate = 'import-ask'; error = "Nothing was saved: $why$(if (-not $Seen) { " A program sends 'seen' too: the 'stamp' of this answer, after somebody looked at the list." })"; readField = 'seen'; again = [bool]$Seen; from = $From; stamp = $Plan.stamp
+                       differences = @($Plan.differences); created = @($Plan.created); filled = @($Plan.filled); left = @($Plan.left); stuck = @($Plan.stuck) }
+}
+
+function Get-PimManagerOwnerImportText {
+    # PURE. What an import did, by number and name, in one sentence for the page.
+    param([Parameter(Mandatory)][hashtable]$Plan)
+    $names = { param($l) $a = @($l | ForEach-Object { if ($_ -is [string]) { $_ } else { "$($_.name)" } }); " ($(@($a | Select-Object -First 8) -join ', ')$(if ($a.Count -gt 8) { " and $($a.Count - 8) more" }))" }
+    $t = [System.Collections.Generic.List[string]]::new()
+    $c = @($Plan.changed).Count; $t.Add("$c owner$(if ($c -ne 1) { 's' }) changed$(if ($c) { & $names $Plan.changed })")
+    $k = @($Plan.kept).Count; $t.Add("$k kept$(if ($k) { & $names $Plan.kept })")
+    if (@($Plan.filled).Count) { $t.Add("$(@($Plan.filled).Count) without an owner filled in$(& $names $Plan.filled)") }
+    if (@($Plan.created).Count) { $t.Add("$(@($Plan.created).Count) new$(& $names $Plan.created)") }
+    if (@($Plan.renamed).Count) { $t.Add("$(@($Plan.renamed).Count) renamed ($(@($Plan.renamed | ForEach-Object { "$($_.from) is now $($_.to)" }) -join ', '))") }
+    $s = "$($t -join ', ')."
+    if (@($Plan.stuck).Count) { $s += " $(@($Plan.stuck) -join '. ')." }
+    if (@($Plan.left).Count) { $s += " Not taken over, because it is no sign-in name: $(@($Plan.left) -join '; ')." }
+    return $s
+}
+
+function Get-PimManagerDepartmentsNotStored {
+    <#
+      SAVED-MEANS-READ-1: reads the list back after a save. -Before: the lines the save was made from; -Asked: every line it asked for.
+      Returns the names of the departments whose changed lines are not in the list as they were asked for (none = it is saved).
+      THROWS when the list can't be read: then nobody knows, and that is never "saved".
+    #>
+    param([AllowEmptyCollection()][object[]]$Before = @(), [AllowEmptyCollection()][object[]]$Asked = @(), [Parameter(Mandatory)][string]$ConnectionString)
+    $base = 'PIM-Definitions-Departments'
+    $lines = { param($d) @($d.adds) + @($d.removes) + @($d.modifies | ForEach-Object { $_.after }) | Where-Object { $null -ne $_ } }
+    $mine = @{}; foreach ($r in @(& $lines (Compare-PimRowSets -Before $Before -After $Asked -Base $base))) { $mine["$(Get-PimStoreRowKey -Base $base -Row $r)".Trim().ToLowerInvariant()] = $true }
+    $stored = @(Get-PimSqlRows -ConnectionString $ConnectionString -Entity $base)
+    return @(@(& $lines (Compare-PimRowSets -Before $stored -After $Asked -Base $base)) | Where-Object { $mine.ContainsKey("$(Get-PimStoreRowKey -Base $base -Row $_)".Trim().ToLowerInvariant()) } |
+            ForEach-Object { Get-PimManagerDepartmentLineText -Row $_ -Name } | Sort-Object -Unique)
 }
 
 function Save-PimManagerDepartments {
@@ -11072,12 +12098,26 @@ function Save-PimManagerDepartments {
         # PIM 100.119: the removal check is approved by a SUPERADMIN -- the request's guardApproval ({ approve; reason;
         # lists }). -Confirm is accepted for an older caller and approves nothing.
         [switch]$Confirm,
-        [AllowNull()][object]$GuardApproval
+        [AllowNull()][object]$GuardApproval,
+        # TYPED-OWNER-1: the accounts of the new owners (Get-PimManagerDepartmentOwnerRefusal -Into), written together with the list
+        [AllowNull()][hashtable]$OwnersFound = $null,
+        # KEEP-NEWER-1 -- -SeenRows: the lines of the list the caller made this save from; when the store holds other lines by now nothing is
+        # saved (status 409). -Removed: with -PreserveMissing, the names that are taken away. -All: every department after the save.
+        [AllowNull()][AllowEmptyCollection()][object[]]$SeenRows = $null,
+        [AllowEmptyCollection()][string[]]$Removed = @(),
+        [AllowNull()][AllowEmptyCollection()][object[]]$All = $null
     )
 
     # RFA-MODE-GUI-1: an invalid RFA mode / window length refuses the whole save with its plain reason (nothing written)
     try {
-    $rows = @($Departments | ForEach-Object {
+    # KEEP-NEWER-1: a department that is only in the old setting goes into the list with this save; after it the list is the one truth
+    $takeOver = @()
+    if ($PSBoundParameters.ContainsKey('All') -and $PSBoundParameters.ContainsKey('SeenRows')) {
+        $have = @{}; foreach ($d in @($Departments)) { if ($null -ne $d) { $have["$($d.name)".Trim().ToLowerInvariant()] = $true } }
+        foreach ($d in @($SeenRows)) { if ($null -ne $d) { foreach ($c in 'Department', 'DepartmentName', 'Name') { $v = "$($d.$c)".Trim(); if ($v) { $have[$v.ToLowerInvariant()] = $true; break } } } }
+        $takeOver = @($All | Where-Object { $null -ne $_ -and "$($_.name)".Trim() -and -not $have.ContainsKey("$($_.name)".Trim().ToLowerInvariant()) })
+    }
+    $rows = @(@($Departments) + $takeOver | ForEach-Object {
         if ($null -eq $_) { return }
         $n = "$($_.name)".Trim(); if (-not $n) { $n = "$($_.Name)".Trim() }
         if (-not $n) { return }
@@ -11087,6 +12127,7 @@ function Save-PimManagerDepartments {
             Contact    = "$($_.contact)".Trim()
             Notes      = "$($_.notes)".Trim()
         }
+        if ($_.ownersAll) { $o['OwnersAll'] = $true }   # DEPT-ONE-LINE-1: no column, only for the merge below
         # RFA-MODE-GUI-1: only when the page sent it; one spelling (Off / Approval / Auto) or blank = off
         if ($_.PSObject.Properties['rfaMode']) {
             $rv = "$($_.rfaMode)".Trim()
@@ -11105,7 +12146,7 @@ function Save-PimManagerDepartments {
     } | Where-Object { $_ })
     } catch { return @{ ok = $false; count = 0; error = "$($_.Exception.Message) -- nothing was saved." } }
 
-    if (@($rows).Count -eq 0) {
+    if (@($rows).Count -eq 0 -and -not @($Removed).Count) {
         return @{ ok = $false; count = 0; error = 'no department with a name was supplied -- refusing to write an empty department set (it carries the approval owner chain).' }
     }
     # Review round 1 (security): every owner name not linked yet is looked up in the directory NOW (hosted Manager); a name
@@ -11127,16 +12168,10 @@ function Save-PimManagerDepartments {
     # 🔒 SQL ONLY -- PIM v2 has no file mode, and the ENTITY is what the engine reads, so that is
     # where departments belong (BUG-142).
     #
-    # 🪤 BUT A SAVE MUST NOT LOSE THE OPERATOR'S INPUT. This screen has worked for months; making
-    # the entity write a HARD requirement turned any store hiccup into "your departments are gone",
-    # which is a worse failure than the divergence being fixed. So the entity write is attempted
-    # first and the setting is always written too -- and because Get-PimManagerDepartments reads the
-    # ENTITY FIRST and only falls back to the setting, the two cannot diverge in the direction that
-    # mattered: a stale setting can never override a real entity row or re-route an approval owner.
-    # The result says which stores actually took the write, so a degraded save is visible.
+    # SAVED-MEANS-READ-1: the list and the emptied old setting are ONE transaction, both or none. When the list isn't written nothing is,
+    # and the person is told so: their input is still on the screen. "Saved" is said only after the list was read back and holds
+    # what was asked; when it can't be read back the answer is "not known whether it was saved".
     $cs = (Get-PimManagerStoreCs)
-    $entityOk = $false
-    $entityErr = ''
     $deptMailNote = ''
     $snapshotId = ''
     $deptBase = 'PIM-Definitions-Departments'
@@ -11145,18 +12180,17 @@ function Save-PimManagerDepartments {
     if (-not (Get-Command Test-PimCommitDeltaGuard -ErrorAction SilentlyContinue)) {
         return @{ ok = $false; count = 0; error = "the guard library is not loaded -- nothing was saved; repair the installation (engine\_shared\PIM-ManagerWriteGuards.ps1 is missing or did not load, so the removal check of this save cannot run)" }
     }
-    # ...and the "write the setting when the entity write throws" fallback below is kept ONLY for a failure AFTER the
-    # removal check gave its answer (a store hiccup on the write). When the check itself could not be made -- the rows the
-    # list has now could not be read, the merge / the difference / the check threw -- the setting is NOT written: it is the
-    # list Get-PimManagerDepartments falls back to (every department the entity does not hold, and the whole list when the
-    # entity cannot be read), so writing it then would change the owner chain with no removal check at all.
     $deptChecked = $false
     if ($cs -and (Get-Command Get-PimSqlRows -ErrorAction SilentlyContinue) -and (Get-Command Set-PimSqlEntityRowsTransactional -ErrorAction SilentlyContinue)) {
         try {
-            $curRows = @(Get-PimSqlRows -ConnectionString $cs -Entity $deptBase)
+            $curRows = if ($PSBoundParameters.ContainsKey('SeenRows')) { @($SeenRows) } else { @(Get-PimSqlRows -ConnectionString $cs -Entity $deptBase) }
             # Assign, THEN wrap: the merger returns its array as ONE object (,$arr), so @(<call>) would nest it.
-            $merged = Merge-PimManagerDepartmentRows -Current $curRows -Departments $rows -PreserveMissing:$PreserveMissing -Renames @($Renames)
+            $merged = Merge-PimManagerDepartmentRows -Current $curRows -Departments $rows -PreserveMissing:$PreserveMissing -Renames @($Renames) -Removed $Removed
             $merged = @($merged)
+            # the line of a group that names the department counts too: only when no line names one any more is this the last department
+            if (-not @($merged | Where-Object { Get-PimManagerDepartmentLineText -Row $_ -Name }).Count) {
+                return @{ ok = $false; count = 0; status = 409; error = 'this is the last department, and a department says who approves requests. Nothing was saved. Add another department first, then take this one away.' }
+            }
             $ddiff = Compare-PimRowSets -Before $curRows -After $merged -Base $deptBase
             $deptAsks = @(); $deptVerdict = $null
             if (Get-Command Test-PimCommitDeltaGuard -ErrorAction SilentlyContinue) {
@@ -11180,10 +12214,22 @@ function Save-PimManagerDepartments {
             $prevCs = $script:PimSqlCs
             if (-not "$($script:PimSqlCs)".Trim()) { $script:PimSqlCs = $cs }
             try {
-                $cres = Invoke-PimManagerSafeCommit -Base $deptBase -NewRows $merged -Current @{ rows = $curRows; header = $(if ($dspec) { @($dspec.defaultHeader) } else { @() }) } -SqlMode $true
+                $cres = $null
+                # after this save the list is the one truth: the old setting is emptied with it
+                $alsoSet = if ($PSBoundParameters.ContainsKey('All')) { Set-PimSqlSetting -ConnectionString $cs -Name 'Departments' -Value @() -AsStatement -AuditResult 'unknown' } else { $null }
+                try { $cres = Invoke-PimManagerSafeCommit -Base $deptBase -NewRows $merged -Current @{ rows = $curRows; header = $(if ($dspec) { @($dspec.defaultHeader) } else { @() }) } -SqlMode $true -AlsoSetting $alsoSet -OwnersFound $OwnersFound }
+                catch { if (-not $_.Exception.Data.Contains('PimCommitUnknown')) { throw } }   # no answer to the last step: the list itself says below what it holds
             } finally { $script:PimSqlCs = $prevCs }
-            $snapshotId = "$($cres.snapshotId)"
-            $entityOk = $true
+            $notThere = ''
+            try { $away = @(Get-PimManagerDepartmentsNotStored -Before $curRows -Asked $merged -ConnectionString $cs); if ($away.Count) { $notThere = "the list does not show what you asked for ($($away -join ', '))" } }
+            catch { $notThere = 'the list could not be read back'; Write-Warning "  [departments] $notThere after a save: $($_.Exception.Message)" }
+            if ($notThere) {
+                Reset-PimManagerDepartmentOwnerIndex
+                if ($cres) { [void](Send-PimRevauditMailNotice -Gate (Test-PimRevauditMailGate -Road 'departments page' -DepartmentsBefore $curRows -DepartmentsAfter $merged)) }
+                return @{ ok = $false; count = 0; status = 503; unknown = $true; error = "It is not known whether the departments were saved: $notThere. Reload the page and look before you save again." }
+            }
+            $snapshotId = "$(if ($cres) { $cres.snapshotId })"
+            if ($alsoSet) { Update-PimManagerSettingMirror -Name 'Departments' -Value @() }
             # ADMIN-TAKEOVER-1: the old owners are told when mail about an administrator now goes to others (this writer is SuperAdmin only)
             $deptMailNote = Send-PimRevauditMailNotice -Gate (Test-PimRevauditMailGate -Road 'departments page' -DepartmentsBefore $curRows -DepartmentsAfter $merged)
             # PIM 100.119: the SuperAdmin's approval of the departments this save took out -- who, when, why, which.
@@ -11200,22 +12246,15 @@ function Save-PimManagerDepartments {
                 -NewRowCount $merged.Count -Diff $ddiff -Summary ("departments saved from Settings: {0} added, {1} removed, {2} changed (other definition columns preserved)" -f @($ddiff.adds).Count, @($ddiff.removes).Count, @($ddiff.modifies).Count) -CommitId "$($cres.commitId)"
         } catch {
             $entityErr = "$($_.Exception.Message)"
-            if (Test-PimSqlListChangedError -ErrorRecord $_) { return @{ ok = $false; count = 0; status = 409; error = $entityErr } }   # saved nowhere: not in the setting either
+            if (Test-PimSqlListChangedError -ErrorRecord $_) { return @{ ok = $false; count = 0; status = 409; error = $entityErr } }
             if (-not $deptChecked) {
-                return @{ ok = $false; count = 0; error = "the removal check of this save could not be made ($entityErr) -- nothing was saved, to either store: a save that cannot be checked is not applied" }
+                return @{ ok = $false; count = 0; error = "the removal check of this save could not be made ($entityErr) -- nothing was saved: a save that cannot be checked is not applied" }
             }
+            Write-Warning "  [departments] NOT saved: $entityErr"
+            return @{ ok = $false; count = 0; status = 503; error = "the database did not take the change, so nothing was saved. Try again in a few minutes. What it said: $entityErr" }
         }
     } else {
-        $entityErr = 'no SQL store is wired in this host (PIM v2 is SQL-only -- configure the store)'
-    }
-    try { Set-PimManagerSetting -Name 'Departments' -Value @($Departments) }
-    catch {
-        if (-not $entityOk) {
-            return @{ ok = $false; count = 0; error = "departments could not be saved to either store: $entityErr / $($_.Exception.Message)" }
-        }
-    }
-    if (-not $entityOk) {
-        Write-Warning "  [departments] saved, but NOT to PIM-Definitions-Departments ($entityErr) -- the engine reads that entity, so the owner chain will not see these until the store is reachable."
+        return @{ ok = $false; count = 0; status = 503; error = 'there is no connection to the database, so nothing was saved' }
     }
     # 2026-09-21 (operator: "i have set an owner here but still shows as no owner"): the owner index is cached for the
     # process and NOTHING ever cleared it -- Reset-PimManagerDepartmentOwnerIndex existed and had no caller, so saved
@@ -11226,9 +12265,7 @@ function Save-PimManagerDepartments {
     $__dobSave = $null; try { $__dobSave = Update-PimManagerDepartmentOwnerBinding -Prepared $(if ($__dobChk) { $__dobChk.bind } else { $null }) } catch { $__dobSave = $null }
     if ($__dobSave -and -not $__dobSave.ok -and "$($__dobSave.error)") { Write-Warning "  [departments] $($__dobSave.error)" }
     return @{ ok = $true; count = @($rows).Count; error = ''; ownerWarning = "$__dobWarn"; mailNote = "$deptMailNote"
-              entityWritten = $entityOk; entityError = $entityErr; snapshotId = $snapshotId
-              note = $(if ($entityOk) { 'Saved to PIM-Definitions-Departments (the store the engine reads).' }
-                       else { "Saved, but NOT to the engine's store: $entityErr" }) }
+              snapshotId = $snapshotId; note = 'Saved to PIM-Definitions-Departments (the store the engine reads).' }
 }
 
 function Get-PimManagerApprovers {
@@ -11494,13 +12531,14 @@ function Get-PimDelegationTierLevel {
 }
 
 function Get-PimManagerPreflightStamp {
-    # The preflight cache key: instance + the store's change signal (row count + newest UpdatedUtc over pim.Rows). A read
+    # The preflight cache key: instance + the store's change signal (row count + newest UpdatedUtc over pim.Rows, and when the naming was saved). A read
     # that fails yields a unique stamp, so nothing is served from the cache (fail-open). Shared by GET /api/preflight and
     # the Home overview's validation tile (BUG-264: the tile used to re-run the validator on every Home load).
     $stamp = "$($script:PimInstanceName)"
     try {
-        $sig = Invoke-PimSqlQuery -ConnectionString $script:PimSqlCs -Sql "SELECT COUNT(*) AS c, CONVERT(VARCHAR(33), MAX(UpdatedUtc), 126) AS m FROM pim.Rows" | Select-Object -First 1
-        $stamp += "|sql:rows=$($sig.c):max=$($sig.m)"
+        $sig = Invoke-PimSqlQuery -ConnectionString $script:PimSqlCs -Sql "SELECT COUNT(*) AS c, CONVERT(VARCHAR(33), MAX(UpdatedUtc), 126) AS m, (SELECT CONVERT(VARCHAR(33), UpdatedUtc, 126) FROM pim.Settings WHERE Name = N'NamingConventions') AS n FROM pim.Rows" | Select-Object -First 1
+        $stamp += "|sql:rows=$($sig.c):max=$($sig.m)|naming=$($sig.n)"   # NAMING-CHECK-ONCE-1: other naming settings give another answer about the same lines
+        if (Get-Command Read-PimOwnerRecord -ErrorAction SilentlyContinue) { foreach ($n in 'OwnerIdentities', 'OwnerOtherAccount', 'OwnerAccountGone') { $r = Read-PimOwnerRecord -Name $n; $stamp += "|${n}=$(if ($r.ok) { @($r.map.Keys | Sort-Object) -join ',' } else { [datetime]::UtcNow.ToString('o') })" } }   # TYPED-OWNER-1
     } catch { $stamp += "|sql:" + [datetime]::UtcNow.ToString('o') }
     return $stamp
 }
@@ -12211,7 +13249,7 @@ function Get-PimManagerAttentionSources {
             # after its approval (an approved request never expires, so without a window it would light the badge forever).
             $__obCut = [datetime]::UtcNow.AddDays(-7)
             $src.offboardApproved = @(Get-PimApprovalRequests -Status 'Approved' | Where-Object {
-                    $_ -and "$($_.action)" -eq 'offboard' -and -not "$($_.executedUtc)".Trim() -and
+                    $_ -and "$($_.action)" -eq 'offboard' -and "$($_.detail.kind)" -ne 'whole-save' -and -not "$($_.executedUtc)".Trim() -and
                     $(try { [datetime]::Parse("$($_.decidedUtc)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal') -ge $__obCut } catch { $false }) } |
                 ForEach-Object { [pscustomobject]@{ id = "$($_.id)"; target = "$($_.target)"; decidedUtc = "$($_.decidedUtc)" } })
         }
@@ -12237,10 +13275,11 @@ function Get-PimManagerAttentionSources {
             $rels = @(@(Get-PimGuardReleases) | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ r = $_; state = (Get-PimGuardReleaseState -Release $_ -NowUtc $now) } })
             # A hold with an ACTIVE or PENDING release of that exact plan is not waiting for a release (a pending one is counted below).
             $covered = @{}; foreach ($x in @($rels | Where-Object { $_.state -in @('active', 'pending') })) { $covered[("{0}|{1}|{2}" -f "$($x.r.guardId)", "$($x.r.scope)", "$($x.r.planHash)").ToLowerInvariant()] = $true }
-            $src.guardHolds = @(@(Get-PimGuardHolds -Fresh) | Where-Object { $_ -and "$($_.planHash)".Trim() -and $relKind["$($_.guardId)".Trim().ToLowerInvariant()] -eq 'release' -and
+            $__gh = @(Get-PimGuardHolds -Fresh); if (Get-Command Get-PimUnnamedShownHolds -ErrorAction SilentlyContinue) { $__gh = @(Get-PimUnnamedShownHolds -Holds $__gh) }
+            $src.guardHolds = @($__gh | Where-Object { $_ -and "$($_.planHash)".Trim() -and $relKind["$($_.guardId)".Trim().ToLowerInvariant()] -eq 'release' -and
                     -not $covered[("{0}|{1}|{2}" -f "$($_.guardId)", "$($_.scope)", "$($_.planHash)").ToLowerInvariant()] } |
                 ForEach-Object { [pscustomobject]@{ guardId = "$($_.guardId)"; scope = "$($_.scope)"; count = (& $toInt $_.count); items = @($(if ((Get-Command Test-PimLeaverHold -ErrorAction SilentlyContinue) -and (Test-PimLeaverHold -Hold $_)) { $_.items })) } })   # LEAVER-HOLD-MAIL-1: people only
-            $src.guardReleases = @($rels | Where-Object { $_.state -eq 'pending' } | ForEach-Object { [pscustomobject]@{ guardId = "$($_.r.guardId)"; createdBy = "$($_.r.createdBy)" } })
+            $src.guardReleases = @($rels | Where-Object { $_.state -eq 'pending' } | ForEach-Object { [pscustomobject]@{ guardId = "$($_.r.guardId)"; createdBy = "$($_.r.createdBy)"; change = [bool](Test-PimGuardChange -Release $_.r) } })
         }
     } catch { $errs.Add("guards: $($_.Exception.Message)") }
     # 5. the second approver: a staged change its stager may not commit (off = nothing waits for a second person).
@@ -12305,6 +13344,8 @@ function Get-PimManagerAttentionSources {
     # PASS-RECEIVER-SEEN-1: departments of which no owner can receive a pass
     try { $src.passReceivers = @(Get-PimManagerPassReceiverNotes | Where-Object { $_.state -in 'none', 'unread' }) }
     catch { $errs.Add("whether the owners of the departments can receive a pass: $($_.Exception.Message)") }
+    try { $ocCs = "$(Get-PimManagerStoreCs)"; if ($ocCs) { $src['ownerChanges'] = @(Get-PimSqlAuditEvents -ConnectionString $ocCs -Actions 'owner.change' -FromUtc ([datetime]::UtcNow.AddDays(-7)) -Top 100) } }   # OWNER-CHANGE-TOLD-1
+    catch { $errs.Add("changes of owners and approvers: $($_.Exception.Message)") }
     # 7. PIM 100.93: policy settings that wait for the customer's choice, or are asked again after new advice. NOT blocking:
     #    nothing is held and nothing fails while a setting waits -- the engine simply leaves that setting alone.
     try {
@@ -12424,7 +13465,7 @@ function Get-PimManagerAttention {
     $gr = @($s.guardReleases)
     if ($gr.Count) {
         $items.Add([ordered]@{ id = 'guard-releases'; tab = 'guards'; count = $gr.Count
-            text = ("{0} waiting for a second SuperAdmin" -f (& $plural $gr.Count 'guard release' 'guard releases'))
+            text = ("{0} waiting for a second SuperAdmin" -f $(if (@($gr | Where-Object { $_.change }).Count) { & $plural $gr.Count 'request about a guard' 'requests about guards' } else { & $plural $gr.Count 'guard release' 'guard releases' }))
             canAct = [bool]($isSuper -and @($gr | Where-Object { "$($_.createdBy)".Trim().ToLowerInvariant() -ne $me }).Count); who = 'a SuperAdmin other than the one who released it approves it'
             guardIds = @(@($gr | ForEach-Object { "$($_.guardId)".Trim() } | Where-Object { $_ }) | Sort-Object -Unique) })   # GUARDS-RED-COUNT
     }
@@ -12473,6 +13514,11 @@ function Get-PimManagerAttention {
             text = $(if ($sp.Count -eq 1) { "$($sp[0].text)" } else { "$($sp.Count) administrators of the managing company get nothing here, because your company has its own administrators with the same names: $(@($sp | Select-Object -First 10 | ForEach-Object { "$($_.name)" }) -join ', ')$(if ($sp.Count -gt 10) { " and $($sp.Count - 10) more" }). The rights are meant for the people of the managing company, not for yours. What to do: for each name, give one of the two another name. Change the name of your own administrator, or ask the managing company to change theirs. The rights then come by themselves" })
             canAct = $isAdmin; who = 'an Admin or SuperAdmin, together with the managing company' })
     }
+    # OWNER-CHANGE-TOLD-1: told to every administrator but the one who did it. Nothing waits for it, so it is a line "For your information".
+    if ($isAdmin) {
+        $oc = @($s.ownerChanges | Where-Object { $_ -and "$($_.result)" -eq 'ok' -and "$($_.actor)".Trim() -ine $me })
+        if ($oc.Count) { $items.Add([ordered]@{ id = 'owner-changes'; tab = 'audit'; count = $oc.Count; blocking = $false; sev = 'info'; text = (Get-PimManagerOwnerChangeText -Events $oc); canAct = $true; who = 'an Admin or SuperAdmin' }) }
+    }
     if ("$($s.packageRefused)".Trim()) {
         $items.Add([ordered]@{ id = 'package-refused'; tab = 'jobschedule'; count = 1; blocking = $false; text = "$($s.packageRefused)"
             canAct = $isSuper; who = 'a SuperAdmin, together with the managing company' })
@@ -12483,7 +13529,7 @@ function Get-PimManagerAttention {
         $items.Add([ordered]@{ id = $(if ($kind -eq 'none') { 'pass-receivers' } else { 'pass-receivers-unread' }); tab = 'departments'; count = $rn.Count; blocking = $false; sev = $(if ($kind -eq 'none') { 'amber' } else { 'info' })
             text = $(if ($kind -eq 'none') { "No owner of {0} can receive a pass, so their new administrators get none: {1}. What to do: choose another owner, or give the administrator an own mail address. The account of a shared mailbox is usually switched off" -f (& $plural $rn.Count 'department' 'departments'), $names }
                      else { "Not checked for {0} whether the owners can receive a pass: {1}. The next run tries again" -f (& $plural $rn.Count 'department' 'departments'), $names })
-            canAct = $isSuper; who = 'a SuperAdmin changes the owners (Access > Departments & owners); an Admin gives an administrator an own mail address' })
+            canAct = $isSuper; who = 'a SuperAdmin changes the owners (Reviews & controls > Departments & owners); an Admin gives an administrator an own mail address' })
     }
     # PIM 100.93 (lane policy-page): two NON-BLOCKING lines (blocking = $false, amber). A setting that waits for a choice
     # holds nothing and breaks nothing, so it is never part of the red menu count or of `total` -- Overview lists it under
@@ -12552,6 +13598,30 @@ function Get-PimHomeGraphData {
     return $g
 }
 
+function Get-PimManagerPassNotMadeNotice {
+    <#
+      PASS-NOT-MADE-SAID-1: the Home line for administrators who got no first-time pass because mail cannot be sent. The engine
+      wrote them down in its last runs (pim.Settings 'AdminTapHeld': person -> { reason; day }); the line stays only while the
+      SAME check still answers the same. $null = nothing to say. -Held / -Check: test seams.
+    #>
+    param([scriptblock]$Held, [scriptblock]$Check, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not $Held) { $Held = { Get-PimManagerSetting -Name 'AdminTapHeld' } }
+    if (-not $Check) { $Check = { Test-PimTapMailReady -Recipient 'somebody@example.com' } }
+    $h = & $Held; if ($h -is [string]) { $h = $h | ConvertFrom-Json }
+    if (-not $h) { return $null }
+    $from = $NowUtc.ToUniversalTime().AddDays(-1).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+    $all = @(if ($h -is [System.Collections.IDictionary]) { $h.Values } else { $h.PSObject.Properties | ForEach-Object { $_.Value } })
+    $new = @($all | Where-Object { $_ -and [string]::CompareOrdinal("$($_.day)", $from) -ge 0 })
+    if (-not $new.Count) { return $null }
+    $c = & $Check
+    if ($c.ok) { return $null }
+    $n = @($new | Where-Object { "$($_.reason)" -ceq "$($c.reason)" }).Count
+    if (-not $n) { return $null }
+    $why = if ("$($c.plain)") { "$($c.plain)" } else { "the mail cannot be sent: $($c.reason)" }
+    return [ordered]@{ id = 'first-pass-no-mail'; sev = 'amber'; tab = 'getstarted'; step = 'mail'
+        text = "$n administrator$(if ($n -ne 1) { 's' }) got no first-time pass: no pass was made and nothing was sent, because $why. Set up mail; the passes are made and sent by themselves after that." }
+}
+
 function Get-PimManagerHealthNotices {
     <#
       §100.3 (2026-10-09): the health lines Home shows for settings that are in a state the operator must know about.
@@ -12587,6 +13657,7 @@ function Get-PimManagerHealthNotices {
             $out.Add([ordered]@{ id = 'msp-downlink-off'; sev = 'amber'; tab = 'settings'; text = "MSP managed-tenant updates is switched off in Settings > Features & edition -- $what until it is switched on." })
         }
     } catch { & $missed }
+    if (Get-Command Test-PimTapMailReady -ErrorAction SilentlyContinue) { try { $pn = Get-PimManagerPassNotMadeNotice; if ($pn) { $out.Add($pn) } } catch { & $missed } }
     try {
         if (Get-Command Test-PimNamingConventionsUsable -ErrorAction SilentlyContinue) {
             $nc = $null; try { $nc = Get-PimManagerSetting -Name 'NamingConventions' } catch { $nc = $null; & $missed }
@@ -12616,6 +13687,27 @@ function Get-PimManagerHealthNotices {
         if ($__lw.Count) {
             $out.Add([ordered]@{ id = 'leaver-still-has-access'; sev = 'amber'; tab = 'accounts'; blocking = $false
                 text = $(if ($__lw.Count -eq 1) { "$($__lw[0].Value.text)" } else { "$($__lw.Count) people have left or their end date has passed, and they still have access or an account that is on: $(@($__lw | Select-Object -First 5 | ForEach-Object { $_.Name }) -join ', ')$(if ($__lw.Count -gt 5) { " and $($__lw.Count - 5) more" }). What each of them still has, and what to do: Accounts & TAP." }) })
+        }
+    } catch { & $missed }
+    # DATABASE-LOOK-1: something in PIM Manager's own database that it did not make, by name, and what waits for it, if anything (the database job's record)
+    try {
+        $__dl = Get-PimManagerDatabaseLookNotice; if ($__dl) { $out.Add($__dl) }
+    } catch { & $missed }
+    # WORKER-OWN-LIST-1: what the database refused the server worker, and a list of emergency accounts it could not use.
+    try {
+        if (Get-Command Get-PimWorkerStoreNotices -ErrorAction SilentlyContinue) { foreach ($__ws in @(Get-PimWorkerStoreNotices -Heartbeat (Get-PimManagerSetting -Name 'HybridWorkerHeartbeat'))) { if ($__ws) { $out.Add($__ws) } } }
+    } catch { & $missed }
+    # EMERGENCY-UNNAMED-1: no emergency account is named, and who waits because of that. Both lines are gone as soon as one is named. The holds are
+    # read only then.
+    try {
+        if ((Get-Command Test-PimEmergencyUnnamed -ErrorAction SilentlyContinue) -and (Test-PimEmergencyUnnamed)) {
+            $__uh = @(Get-PimUnnamedStoredHolds)
+            if ($__uh.Count) { $out.Add((Get-PimUnnamedNotice -Hold $__uh)) }
+            $out.Add([ordered]@{ id = 'emergency-unnamed'; sev = 'amber'; tab = 'emergency'; blocking = $false; text = 'No emergency account is named. Name your emergency accounts on the page Emergency access.' })
+        } elseif ((Get-Command Get-PimEmergencyUnknownNotice -ErrorAction SilentlyContinue) -and "$($script:PimSqlCs)".Trim()) {
+            # not known for longer than an hour: every account is protected until then, so somebody has to say which ones they are
+            $__ub = Get-PimBreakGlassAccountStatus
+            if ("$($__ub.listState)" -eq 'unknown') { $__un = Get-PimEmergencyUnknownNotice -ConnectionString $script:PimSqlCs -Code "$($__ub.listCode)" -Why "$($__ub.error)"; if ($__un) { $out.Add($__un) } }
         }
     } catch { & $missed }
     # AZ-PIM-ONLY-1 (c): Deny in Microsoft's PIM-only mode would refuse the engine's right on a subscription -- one amber line per such
@@ -12855,6 +13947,18 @@ function Get-PimHomeOverview {
                     applied   = $applied                # $null = not known
                     knownOk   = [bool]($drifted -or $noDrift)   # $false = not known: the page says neither "corrected" nor "no drift"
                 }
+            }
+            # HOME-NO-DRIFT: the last engine job looked at its OWN area only; the Drift page compares every area. Home says "no
+            # drift" only when both agree: never while that page counts something, has not looked yet, or could not look everywhere.
+            if ($drift -and (Get-Command Get-PimDriftCached -ErrorAction SilentlyContinue)) {
+                $dv = $null; try { $dv = Get-PimDriftCached } catch { $dv = $null; Write-Warning "  [home] the drift check could not be read: $($_.Exception.Message)" }
+                $dRead = [bool]($dv -and -not $dv.snapshotMissing -and $dv.counts)
+                $drift.checked = $dRead
+                $drift.missing = $(if ($dRead) { [int]$dv.counts.missing } else { $null })
+                $drift.changed = $(if ($dRead) { [int]$dv.counts.changed } else { $null })
+                $drift.found   = $(if ($dRead) { [Math]::Max([int]$dv.total, [int]$dv.counts.missing + [int]$dv.counts.changed + [int]$dv.counts.extra) } else { $null })
+                $drift.asOfUtc = $(if ($dRead) { "$($dv.refreshedUtc)" } else { '' })
+                if (-not $drifted -and (-not $dRead -or $drift.found -gt 0 -or -not $dv.ok -or [int]$dv.scopesFailed -gt 0 -or $dv.stale)) { $drift.knownOk = $false }
             }
             $status = if ($failed.Count -gt 0) { 'red' } elseif (@($jobs | Where-Object { $_.needsApproval }).Count -gt 0) { 'amber' } elseif ($histCount -eq 0) { 'unknown' } else { 'green' }
             $tiles.jobs = [ordered]@{
@@ -14073,6 +15177,250 @@ function Resolve-PimManagerDirectoryPrincipal {
     return [pscustomobject]$o
 }
 
+function Get-PimManagerOwnerRefusal {
+    <#
+      TYPED-OWNER-1. An owner approves access, so a NEW owner is accepted only when the directory has a person with exactly that
+      sign-in name. -Lines = @{ label; owners = string[]; known = string[] }: a name in `known` is already stored on that line and is
+      not asked about (an older line can still be saved; Check for problems names it). Returns '' (all accepted) or the text for the
+      person. Not found, still being looked up and not readable are all refused. Nothing is written here: the accounts that were found go
+      into -Into (address -> object id), and the save writes them in its own transaction (Invoke-PimManagerSafeCommit -OwnersFound).
+      -Resolve { param($upn) -> answer }: seam for tests. -Save { param($found) }: something else with them (a check only: { }).
+    #>
+    param([AllowEmptyCollection()][object[]]$Lines = @(), [scriptblock]$Resolve, [scriptblock]$Save, [AllowNull()][hashtable]$Into = $null)
+    if (-not $Resolve) { $Resolve = { param($u) Resolve-PimManagerDirectoryPrincipal -Kind user -KeyType $(if ((Get-PimOwnerEntryForm $u) -eq 'id') { 'id' } else { 'upn' }) -Key $u -FailedFreshMinutes 2 } }
+    if (-not $Save) { $Save = { param($f) if ($null -eq $Into) { throw 'this save does not keep it' }; foreach ($k in @($f.Keys)) { $Into[$k] = $f[$k] } } }
+    $rec = $null; $found = @{}
+    $said = @{}; $out = [System.Collections.Generic.List[string]]::new()
+    foreach ($l in @($Lines)) {
+        if ($null -eq $l) { continue }
+        $known = @($l.known | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+        foreach ($n in @($l.owners | ForEach-Object { "$_".Trim() } | Where-Object { $_ })) {
+            if ($known -contains $n) { continue }
+            if (-not $said.ContainsKey($n)) {
+                $a = $null
+                try { $a = & $Resolve $n } catch { $a = [pscustomobject]@{ state = 'unavailable'; detail = "$($_.Exception.Message)" } }
+                $said[$n] = switch ("$($a.state)") {
+                    'found'    {
+                        $id = @($a.principals | ForEach-Object { "$($_.id)" } | Where-Object { $_ } | Select-Object -Unique)
+                        if ($null -eq $rec) { $rec = Read-PimOwnerRecord -Fresh }
+                        if ($id.Count -ne 1) { "it is not clear which account '$n' is" }
+                        elseif (-not $rec.ok) { "it could not be read who the owners were when they were chosen, so '$n' is not accepted now" }
+                        elseif ((Get-PimOwnerVerdict -Address $n -Id $id[0] -Map $rec.map -TenantId "$(Get-PimManagerInstallTenantId)") -eq 'other') { "'$n' belongs to another account now than when this person was chosen as owner. Confirm the owner first (Reviews & controls > Departments & owners)" }
+                        else { if ((Get-PimOwnerEntryForm $n) -eq 'address') { $found[$n.ToLowerInvariant()] = $id[0] }; '' }
+                    }
+                    'notfound' { "nobody in the directory has the sign-in name '$n'" }
+                    'pending'  { "'$n' is being looked up in the directory now, usually about a minute -- save again after that" }
+                    'invalid'  { if (@($n.ToCharArray() | Where-Object { $_ -eq '@' }).Count -gt 1) { "'$n' looks like two sign-in names run together" } else { "'$n' is not a sign-in name (name@domain)" } }
+                    default    { "the directory could not be read, so '$n' is not accepted ($($a.detail))" }
+                }
+            }
+            if ($said[$n]) { $out.Add("$($l.label): $($said[$n])") }
+        }
+    }
+    if (-not $out.Count) {
+        if ($found.Count) { try { & $Save $found | Out-Null } catch { return "Nothing was saved. It could not be written down which account the owner is: $((("$($_.Exception.Message)") -split "`n")[0]). Try again." } }
+        return ''
+    }
+    return "Nothing was saved. An owner approves access, so only a person from the directory can be one. $(@($out | Select-Object -Unique) -join '. '). Pick the person from the list, or type the whole sign-in name."
+}
+
+function New-PimManagerOwnerRecordStep {
+    # TYPED-OWNER-1: what a save needs to write down which account its new owners are. -Found: address -> object id; none = $null. Made before
+    # the transaction opens: finding out who the person is may itself read the store.
+    param([AllowNull()][hashtable]$Found)
+    if (-not $Found -or -not $Found.Count) { return $null }
+    $by = ''; try { $by = "$((Get-PimManagerRole).identity)" } catch { $by = '' }
+    [void](Get-PimSqlSettingAudit -Name 'OwnerIdentities')
+    return @{ found = $Found; by = $by; tid = "$(Get-PimManagerInstallTenantId)" }
+}
+
+function Add-PimManagerOwnerRecordEntries {
+    # Puts the accounts of -Step into -Map. $false = the record says the same already, so there is nothing to write.
+    param([Parameter(Mandatory)][hashtable]$Map, [Parameter(Mandatory)][hashtable]$Step)
+    $new = $false
+    foreach ($a in @($Step.found.Keys)) {
+        $k = "$a".Trim().ToLowerInvariant()
+        if ($Map[$k] -and "$($Map[$k].id)" -ieq "$($Step.found[$a])") { continue }
+        $Map[$k] = @{ id = "$($Step.found[$a])".ToLowerInvariant(); tid = "$($Step.tid)"; by = "$($Step.by)"; at = [datetime]::UtcNow.ToString('o') }; $new = $true
+    }
+    return $new
+}
+
+function Invoke-PimManagerOwnerRecordTx {
+    # TYPED-OWNER-1: writes the accounts of -Step in the transaction of the save that brings the owners: both or none. The record is read and
+    # held in that transaction, so two people who save at once don't lose each other's owners. THROWS = nothing of the save is kept.
+    param([Parameter(Mandatory)]$Connection, [Parameter(Mandatory)]$Transaction, [Parameter(Mandatory)][hashtable]$Step)
+    try {
+        $c = $Connection.CreateCommand(); $c.Transaction = $Transaction
+        $c.CommandText = "SELECT ValueJson FROM pim.Settings WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'OwnerIdentities'"
+        $raw = $c.ExecuteScalar(); if ($raw -is [DBNull]) { $raw = $null }
+        $map = ConvertTo-PimOwnerRecordMap -Value $raw
+        foreach ($a in @($Step.found.Keys)) { if ((Get-PimOwnerVerdict -Address $a -Id $Step.found[$a] -Map $map -TenantId $Step.tid) -eq 'other') { throw "'$a' was confirmed as another account a moment ago" } }
+        if (-not (Add-PimManagerOwnerRecordEntries -Map $map -Step $Step)) { return }
+        $s = Set-PimSqlSetting -ConnectionString $script:PimSqlCs -Name 'OwnerIdentities' -ValueJson (ConvertTo-Json -InputObject $map -Depth 4 -Compress) -AsStatement -AuditResult 'unknown'
+        $w = $Connection.CreateCommand(); $w.Transaction = $Transaction; $w.CommandText = $s.sql
+        foreach ($n in $s.parameters.Keys) { [void]$w.Parameters.AddWithValue("@$n", $(if ($null -eq $s.parameters[$n]) { [DBNull]::Value } else { $s.parameters[$n] })) }
+        [void]$w.ExecuteNonQuery()
+    } catch { throw [System.Exception]::new("It could not be written down which account the owner is: $((("$($_.Exception.Message)") -split "`n")[0])", $_.Exception) }
+}
+
+function Complete-PimManagerOwnerRecord {
+    # After the record was written: read it again next time, and take away the notes that the address belonged to another account or to none.
+    param([Parameter(Mandatory)][hashtable]$Found)
+    $global:PIM_OwnerRecordCache = @{}
+    foreach ($a in @($Found.Keys)) { Set-PimOwnerOtherAccount -Address $a -Right; Set-PimOwnerOtherAccount -Name 'OwnerAccountGone' -Address $a -Right }
+}
+
+function Save-PimManagerOwnerIdentity {
+    # TYPED-OWNER-1: an administrator confirms which account an owner is; no list is saved with it. -Found: address -> object id. Written only
+    # when nobody else changed the record meanwhile, so two people who save at once don't lose each other's owners. THROWS when it was not written.
+    param([Parameter(Mandatory)][hashtable]$Found)
+    $step = New-PimManagerOwnerRecordStep -Found $Found
+    if (-not $step) { return }
+    for ($i = 0; $i -lt 5; $i++) {
+        $raw = Get-PimSettingRaw -Name 'OwnerIdentities'
+        $map = ConvertTo-PimOwnerRecordMap -Value $raw
+        if (-not (Add-PimManagerOwnerRecordEntries -Map $map -Step $step) -or [int](Set-PimSettingIfUnchanged -Name 'OwnerIdentities' -NewValueJson (ConvertTo-Json -InputObject $map -Depth 4 -Compress) -ExpectedValueJson $raw)) {
+            Complete-PimManagerOwnerRecord -Found $Found
+            return
+        }
+    }
+    throw 'other people are saving owners at the same moment'
+}
+
+function Get-PimManagerOwnersToConfirm {
+    <#
+      TYPED-OWNER-1: every owner, sponsor and approver on the stored lines that isn't tied to an account yet ('confirm'), whose address
+      belongs to another account now ('other'), or that is no person at all ('text'). Nothing is changed.
+      Returns { ok; error; tied; owners = { address; state; where[] } }.
+    #>
+    param([scriptblock]$ReadRows, [AllowNull()][hashtable]$Records, [AllowNull()][hashtable]$Other, [AllowNull()][hashtable]$Gone)
+    if (-not $ReadRows) { $ReadRows = { param($b) (Read-PimRows -BaseName $b -NoScope).rows } }
+    $tid = "$(Get-PimManagerInstallTenantId)"; $seen = [ordered]@{}
+    try {
+        if ($null -eq $Records) { $r = Read-PimOwnerRecord -Fresh; if (-not $r.ok) { throw $r.reason }; $Records = $r.map }
+        if ($null -eq $Other) { $r = Read-PimOwnerRecord -Name 'OwnerOtherAccount' -Fresh; if (-not $r.ok) { throw $r.reason }; $Other = $r.map }
+        if ($null -eq $Gone) { $r = Read-PimOwnerRecord -Name 'OwnerAccountGone' -Fresh; if (-not $r.ok) { throw $r.reason }; $Gone = $r.map }
+        foreach ($b in 'PIM-Definitions-Departments', 'PIM-Definitions-Roles', 'PIM-Definitions-Services', 'PIM-Definitions-Organization', 'PIM-Definitions-Tasks', 'PIM-Definitions-Projects',
+                       'PIM-Definitions-Processes', 'PIM-Definitions-CrossOrg', 'PIM-Definitions-Resources', 'PIM-Assignments-Roles-Groups', 'PIM-Assignments-Roles-AUs', 'PIM-Assignments-Azure-Resources') {
+            $cols = @(Get-PimOwnerColumns $b)
+            foreach ($row in @(& $ReadRows $b | Where-Object { $_ })) {
+                $name = ''; foreach ($c in 'GroupName', 'Department', 'DepartmentName', 'RoleDefinitionName', 'GroupTag') { $name = "$($row.$c)".Trim(); if ($name) { break } }
+                foreach ($c in $cols) { foreach ($n in @("$($row.$c)" -split '[|;,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+                    if (-not $seen.Contains($n)) { $seen[$n] = [System.Collections.Generic.List[string]]::new() }
+                    if ($name -and $seen[$n] -notcontains $name) { $seen[$n].Add($name) }
+                } }
+            }
+        }
+    } catch { return [ordered]@{ ok = $false; error = "the owners could not be read: $((("$($_.Exception.Message)") -split "`n")[0])"; tied = 0; owners = @() } }
+    $tied = 0
+    $list = foreach ($n in @($seen.Keys)) {
+        $form = Get-PimOwnerEntryForm $n
+        $state = if ($form -eq 'id') { '' } elseif ($form -eq 'none') { 'text' } elseif ($Other.ContainsKey($n.ToLowerInvariant())) { 'other' } elseif ($Gone.ContainsKey($n.ToLowerInvariant())) { 'gone' }
+                 elseif ((Get-PimOwnerVerdict -Address $n -Id '' -Map $Records -TenantId $tid) -eq 'none') { 'confirm' } else { '' }
+        if ($state) { [pscustomobject][ordered]@{ address = $n; state = $state; where = @($seen[$n].ToArray()) } } else { $tied++ }
+    }
+    return [ordered]@{ ok = $true; error = ''; tied = $tied; owners = @($list | Sort-Object @{ e = { @('other', 'gone', 'text', 'confirm').IndexOf($_.state) } }, address) }
+}
+
+function Confirm-PimManagerOwner {
+    <#
+      TYPED-OWNER-1: an administrator says that the account which has this address now is the owner. Without -Id: only says who it is.
+      With -Id: the account the administrator saw; written down when it is still that one. Returns { status; body }.
+    #>
+    param([string]$Address, [string]$Id = '', [scriptblock]$Resolve, [scriptblock]$Save, [AllowNull()][object]$Stored)
+    $a = "$Address".Trim()
+    if ($null -eq $Stored) { $Stored = Get-PimManagerOwnersToConfirm }
+    if (-not $Stored.ok) { return @{ status = 503; body = [ordered]@{ ok = $false; error = "Nothing was changed: $($Stored.error)" } } }
+    $line = @($Stored.owners | Where-Object { $_.address -ieq $a -and $_.state -in 'confirm', 'other', 'gone' })[0]
+    if (-not $line) { return @{ status = 404; body = [ordered]@{ ok = $false; error = "'$a' is not an owner that waits to be confirmed." } } }
+    if (-not $Resolve) { $Resolve = { param($u) Resolve-PimManagerDirectoryPrincipal -Kind user -KeyType upn -Key $u -FailedFreshMinutes 2 -MaxAgeHours 1 -Fresh } }
+    $r = $null; try { $r = & $Resolve $a } catch { $r = [pscustomobject]@{ state = 'unavailable'; detail = "$($_.Exception.Message)" } }
+    $p = @($r.principals | Where-Object { $_ -and "$($_.id)" })
+    if ("$($r.state)" -ne 'found' -or $p.Count -ne 1) {
+        if ("$($r.state)" -eq 'notfound') { Set-PimOwnerOtherAccount -Name 'OwnerAccountGone' -Address $a }
+        $why = switch ("$($r.state)") { 'pending' { "'$a' is being looked up in the directory now, usually about a minute. Try again after that." } 'notfound' { "Nobody in the directory has the sign-in name '$a'. Choose another owner." }
+                 'found' { "It is not clear which account '$a' is. Choose the owner again." } default { "The directory could not be read ($($r.detail)). Nothing was changed." } }
+        return @{ status = 409; body = [ordered]@{ ok = $false; pending = ("$($r.state)" -eq 'pending'); error = $why } }
+    }
+    $who = [ordered]@{ id = "$($p[0].id)".ToLowerInvariant(); name = "$($p[0].displayName)"; signIn = "$($p[0].userPrincipalName)" }
+    if (-not "$Id".Trim()) { return @{ status = 200; body = [ordered]@{ ok = $true; confirmed = $false; person = $who } } }
+    if ("$Id".Trim() -ine $who.id) { return @{ status = 409; body = [ordered]@{ ok = $false; error = "'$a' is another account now than the one you saw. Nothing was changed. Look again."; person = $who } } }
+    if (-not $Save) { $Save = { param($f) Save-PimManagerOwnerIdentity -Found $f } }
+    try { & $Save @{ $a.ToLowerInvariant() = $who.id } | Out-Null } catch { return @{ status = 503; body = [ordered]@{ ok = $false; error = "Not confirmed: $((("$($_.Exception.Message)") -split "`n")[0])" } } }
+    return @{ status = 200; body = [ordered]@{ ok = $true; confirmed = $true; person = $who } }
+}
+
+function Get-PimManagerOwnerChangeRefusal {
+    # TYPED-OWNER-1 for the lines of any list that name an owner, sponsor or approver. -CheckOnly: nothing is written down yet (a proposal, a file).
+    # Else the accounts of the new owners go into -Into, for the save.
+    param([AllowNull()][object]$Diff, [Parameter(Mandatory)][string]$Base, [switch]$CheckOnly, [AllowNull()][hashtable]$Into = $null)
+    $lines = @(Get-PimOwnerChanges -Diff $Diff -Base $Base -KeyOf { param($r) Get-PimStoreRowKey -Base $Base -Row $r } | Where-Object { $_.op -ne 'removed' } | ForEach-Object { @{ label = $_.line; owners = @($_.names); known = @($_.known) } })
+    if ($CheckOnly) { return (Get-PimManagerOwnerRefusal -Lines $lines -Save { }) }
+    return (Get-PimManagerOwnerRefusal -Lines $lines -Into $Into)
+}
+
+function Write-PimManagerOwnerChange {
+    # OWNER-CHANGE-TOLD-1: a saved change of who owns or approves is one line in the audit history: who, what, before and after. Home tells administrators.
+    param([AllowNull()][object]$Diff, [Parameter(Mandatory)][string]$Base, [string]$CommitId = '', [string]$Source = '')
+    # Never fails the save, which has landed; the change journal of the save itself holds every line before and after as well.
+    try {
+        $e = ConvertTo-PimOwnerChangeEvent -Changes @(Get-PimOwnerChanges -Diff $Diff -Base $Base -KeyOf { param($r) Get-PimStoreRowKey -Base $Base -Row $r }) -Base $Base -Source $Source
+        if ($e) { Write-PimManagerAuditEvent @e -Result 'ok' -CorrelationId $CommitId }
+    } catch { Write-Warning "  [audit] the change of owners in $Base was saved, but not written to the audit history: $($_.Exception.Message)" }
+}
+
+function Get-PimManagerOwnerChangeText {
+    # PURE. The changes of the last days as one line for Home. -Events: 'owner.change' lines, newest first. '' = none.
+    param([AllowEmptyCollection()][object[]]$Events = @())
+    $said = @(foreach ($e in @($Events | Where-Object { $_ })) {
+        $was = @{}; foreach ($l in @($e.before.lines)) { if ($l) { $was["$($l.line)"] = $l.people } }
+        foreach ($l in @($e.after.lines)) {
+            if (-not $l) { continue }
+            $say = { param($p) $x = @(if ($p) { $p.PSObject.Properties | ForEach-Object { "$($_.Value)".Trim() } | Where-Object { $_ } }); if ($x.Count) { $x -join ', ' } else { 'nobody' } }
+            "$($l.line): $(& $say $was["$($l.line)"]) -> $(& $say $l.people) (by $($e.actor), $("$($e.ts)".Substring(0, 10)))"
+        }
+    })
+    $n = 0; foreach ($e in @($Events | Where-Object { $_ })) { $n += [Math]::Max(1, [int]"0$($e.after.count)") }
+    if (-not $n) { return '' }
+    return "Who owns or approves access was changed on $n line$(if ($n -ne 1) { 's' }) in the last 7 days: $(@($said | Select-Object -First 5) -join '; ')$(if ($n -gt 5) { " and $($n - 5) more" }). Did you not expect it? Look in the audit history"
+}
+
+function Invoke-PimManagerExactPerson {
+    <#
+      TYPED-OWNER-1: GET /api/directory/people for somebody who owns a department and is no administrator. They choose owners for their own
+      groups, so they may ask whether ONE whole sign-in name exists. No search: that would show them everybody. Returns @{ status; body }.
+    #>
+    param([string]$Name, [scriptblock]$Resolve)
+    $ctx = $null; try { $ctx = Get-PimManagerDelegatedContext } catch { $ctx = $null }
+    if (-not ($ctx -and $ctx.isDelegated)) { return @{ status = 403; body = @{ error = 'Admin role required to search the directory' } } }
+    if ((Get-PimOwnerEntryForm $Name) -ne 'address') { return @{ status = 403; body = @{ error = 'Only an administrator can search for people. Type the whole sign-in name and press Enter.' } } }
+    if (-not $Resolve) { $Resolve = { param($u) Resolve-PimManagerDirectoryPrincipal -Kind user -KeyType upn -Key $u -FailedFreshMinutes 2 } }
+    $a = & $Resolve ("$Name".Trim()); $s = "$($a.state)"
+    $people = @(if ($s -eq 'found') { $a.principals | ForEach-Object { ConvertTo-PimDirectoryPerson -User $_ } | Where-Object { $_ } | ForEach-Object { [ordered]@{ displayName = "$($_.displayName)"; userPrincipalName = "$($_.userPrincipalName)" } } })
+    return @{ status = 200; body = [ordered]@{ ok = $true; people = $people; truncated = $false; lookupPending = ($s -eq 'pending'); lookup = $(if ($s -in 'found', 'notfound') { 'answered' } elseif ($s -eq 'pending') { 'pending' } else { 'failed' }); lookupError = $(if ($s -notin 'found', 'notfound', 'pending') { "$($a.detail)" } else { '' }) } }
+}
+
+function Get-PimManagerDepartmentOwnerRefusal {
+    # TYPED-OWNER-1 for the departments (the Departments page, Get Started, the CSV file). The owners a department already has, and
+    # those of a department that is renamed in this save, are known. The same department twice is refused: one of the two owners
+    # would be lost without a word.
+    param([AllowNull()][object[]]$Before = @(), [object[]]$After = @(), [object[]]$Renames = @(), [switch]$FullList, [scriptblock]$Resolve,
+          [AllowNull()][hashtable]$Into = $null,   # gets the accounts of the new owners, for the save
+          [object[]]$Sent = @())   # what the page sent: -After holds every department once, so only there it shows that one was sent twice
+    $names = @($After | Where-Object { $_ } | ForEach-Object { "$($_.name)".Trim() } | Where-Object { $_ })
+    $twice = @(@(if ($Sent.Count) { $Sent | Where-Object { $_ } | ForEach-Object { "$($_.name)".Trim() } | Where-Object { $_ } } else { $names }) | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
+    if ($twice.Count) { return "Nothing was saved. The department $($twice -join ', ') is in the list twice. To change its owners, change them on the line that is already there and remove the other line." }
+    $gone = @(if ($FullList) { $Before | Where-Object { $_ -and $names -notcontains "$($_.name)".Trim() } | ForEach-Object { $_.owners } })
+    $lines = foreach ($d in @($After | Where-Object { $_ -and "$($_.name)".Trim() })) {
+        $n = "$($d.name)".Trim(); $from = @($Renames | Where-Object { $_ -and "$($_.to)".Trim() -eq $n } | ForEach-Object { "$($_.from)".Trim() })
+        $was = @($Before | Where-Object { $_ -and ("$($_.name)".Trim() -eq $n -or $from -contains "$($_.name)".Trim()) } | ForEach-Object { $_.owners })
+        @{ label = $n; owners = @($d.owners | ForEach-Object { "$_" -split '[|;,]' }); known = @($was) + @($gone) }
+    }
+    if ($Resolve) { return (Get-PimManagerOwnerRefusal -Lines @($lines) -Resolve $Resolve -Into $Into) }
+    return (Get-PimManagerOwnerRefusal -Lines @($lines) -Into $Into)
+}
+
 function Invoke-PimManagerDirectorySearch {
     <#
       GET /api/directory/people + /api/directory/groups: the picker's search over PIM's SQL (Search-PimDirectoryPrincipals --
@@ -15121,7 +16469,7 @@ function Get-PimManagerBreakGlassRequestView {
 # Manager's store; the decision is the lib's.
 function Get-PimBreakGlassIdentifiers {
     if (Get-Command Get-PimBreakGlassAccountStatus -ErrorAction SilentlyContinue) {
-        $s = Get-PimBreakGlassAccountStatus -ConnectionString "$($script:PimSqlCs)"
+        $s = Get-PimBreakGlassAccountStatus -ConnectionString "$($script:PimSqlCs)" -NoCache   # read now: another copy of PIM Manager may have saved the list a moment ago
         if ($s.storeConfigured -and -not $s.readable) {
             Write-Warning ("  [break-glass] the break-glass account list is UNREADABLE ({0}) -- treating EVERY account as break-glass." -f $s.why)
             $marker = if (Get-Command Get-PimBreakGlassUnreadableMarker -ErrorAction SilentlyContinue) { Get-PimBreakGlassUnreadableMarker } else { '<break-glass-list-unreadable>' }
@@ -15542,6 +16890,7 @@ function Get-PimManagerEnvironmentReport {
             $obj = { param($n) try { Get-PimManagerSettingObject -Name $n } catch { $null } }
             $sp = Get-PimManagerSecondPerson; $rows.Add([ordered]@{ name = 'A second person must approve'; value = $(if (-not $sp.known) { 'not known (a second person is asked for)' } elseif ($sp.on) { 'on' } else { 'off' }); why = 'off = one person can approve alone, and the audit says so; on = always two people' })
             $gr = & $obj 'GuardReleaseSecondPerson'; $rows.Add([ordered]@{ name = 'Guard release needs a second person'; value = $(if ($gr -and $gr.enabled) { 'on' } else { 'off' }); why = 'on = releasing a protective guard needs a second SuperAdmin' })
+            if (Get-Command Get-PimLeaverFirstTimeState -ErrorAction SilentlyContinue) { $lf = Get-PimLeaverFirstTimeState; $rows.Add([ordered]@{ name = (Get-PimLeaverFirstTimeLabel); value = $(if (-not $lf.known) { 'not known (a SuperAdmin is asked first)' } elseif ($lf.choice -eq 'auto') { 'switched off without asking' } else { 'a SuperAdmin is asked first' }); why = 'accounts PIM Manager sees there for the first time; the limit per run and the emergency accounts always count' }) }
             $ps = ''; try { $ps = "$(Get-PimSetting -Name 'PendingSecondApprover')".Trim().Trim('"') } catch { $ps = '' }
             $rows.Add([ordered]@{ name = 'Second approver for pending changes'; value = $(if ($ps) { $ps } else { 'default' }); why = 'who must approve a commit besides the person who staged it' })
             try { $dm = Get-PimManagerDemoConfig; $rows.Add([ordered]@{ name = 'Demo mode'; value = $(if ($dm.on) { 'on' } else { 'off' }); why = 'on = a demo group sees the Manager read-only' }) } catch { }
@@ -15663,6 +17012,31 @@ function Test-PimRowIsBreakGlass {
     }
     foreach ($c in $cand) { if ($Identifiers -contains $c) { return $true } }
     return $false
+}
+
+function Get-PimManagerDeleteStopText {
+    <#
+      EMERGENCY-DELETE-1: why an account that was chosen for deletion is not deleted, for the person who ordered it; '' = nothing about it. Worked out when
+      the list of administrators is asked for and kept nowhere: it stands there once, for as long as the line says Deleted.
+      -List: what Get-PimBreakGlassAccountStatus says now. -Waits: the account waits on Guards because no emergency account is named.
+      The engine closes the order of a named emergency account (status closed); every other refusal leaves it open.
+    #>
+    param([AllowNull()][object]$Order, [AllowNull()][object]$List, [string]$Upn = '', [string]$UserName = '', [switch]$Central, [switch]$Waits)
+    if ($null -eq $Order -or "$($Order.status)" -notin @('approved', 'failed', 'closed')) { return '' }
+    $closed = "$($Order.status)" -eq 'closed'
+    $back = $(if ($Central) { 'The managing company ordered this, and only they can take it back.' } else { 'To take back the order, choose Disable (an account that is off stays off) or Enable (it is switched on).' })
+    $read = $null -ne $List -and (-not $List.storeConfigured -or $List.readable)
+    $named = $read -and (Test-PimRowIsBreakGlass -Row ([pscustomobject]@{ principalId = "$($Order.objectId)"; principalUpn = $Upn; principalName = $UserName }) -Identifiers @($List.protected))
+    if ($closed) {
+        $what = $(if ($read -and -not $named) { 'Not deleted: this was an emergency account when PIM Manager came to it. The order is closed.' } else { 'Not deleted: this is an emergency account. The order is closed.' })
+        if ($Central) { return "$what The managing company ordered this, and only they can order it again." }
+        if ($read -and -not $named) { return "$what To delete it now, choose Disable here first, and then Delete account again." }
+        return "$what To keep it, choose Disable (an account that is off stays off) or Enable (it is switched on). If it is no emergency account any more, take it off the list on the page Emergency access first, choose Disable here, and then Delete account again."
+    }
+    if (-not $read) { return "Not deleted: the list of emergency accounts can't be read, so it is not known whether this is one. Every run looks again. $back" }
+    if ($named) { return "This account will not be deleted: it is an emergency account. $back" }
+    if ($Waits) { return "Not deleted yet: this person is Global Administrator and no emergency account is named, so it waits for a decision on Guards. $back" }
+    return ''
 }
 
 # Pure what-if planner for a bulk revoke. Splits the requested rows into
@@ -15848,7 +17222,9 @@ function Invoke-PimActiveAssignmentRevokeBatch {
         # Who asked. Carried onto the queue entry so the review surface can say who did it (§65.7).
         [string]$By = '',
         # TAKE-BACK-LIMIT-1: these rows were confirmed as a whole (the number typed in, or a second person): @{ plan; count }. The engine reads it.
-        [hashtable]$BulkConfirmed = $null
+        [hashtable]$BulkConfirmed = $null,
+        # EMERGENCY-UNNAMED-1: the accounts of which was said just now that they are ordinary administrators. It stands on the order; the engine goes by it.
+        [string[]]$Ordinary = @()
     )
 
     $results = New-Object System.Collections.ArrayList
@@ -15981,6 +17357,8 @@ function Invoke-PimActiveAssignmentRevokeBatch {
             # Drift Delete's 'scope|key'), so the COMMIT checks it again (Get-PimTrustQueueCommitRefusal) -- a row that is no
             # longer from today when the commit is pressed is refused there too. Not part of the key (de-dupe unchanged).
             if ($rowId) { $payload['sourceRowId'] = $rowId }
+            $unMark = if (@($Ordinary) -contains "$($r.principalId)".Trim()) { New-PimUnnamedOrdinaryMark -Id "$($r.principalId)" -By $who -Role "$((Get-PimManagerRole).role)" } else { $null }
+            if ($unMark) { $payload['ordinary'] = $unMark }
             if ($BulkConfirmed) { $payload['bulkConfirmed'] = [ordered]@{ plan = "$($BulkConfirmed.plan)"; count = [int]$BulkConfirmed.count } }
 
             # Entity/key are the queue's natural addressing. The key identifies WHAT is being
@@ -16003,6 +17381,7 @@ function Invoke-PimActiveAssignmentRevokeBatch {
             # new request. The check and the insert are one SQL statement, so two admins at once cannot both add it.
             $enq = Add-PimSqlQueueChangeUnlessPending -ConnectionString $cs -Change $change
             if (-not $enq.added) {
+                if ($unMark) { Save-PimUnnamedOrdinaryMark -ConnectionString $cs -EntryId "$($enq.existingId)" -Mark $unMark }
                 [void]$results.Add([ordered]@{ id = $rowId; ok = $true; queued = $true; alreadyQueued = $true; queueId = "$($enq.existingId)"; actionType = $actionType })
                 Write-Host ("  [revoke][{0}] ALREADY QUEUED -- principal {1} (the same revoke is still waiting for commit; nothing added)" -f $type, $r.principalId) -ForegroundColor DarkGray
                 continue
@@ -16871,7 +18250,8 @@ function Invoke-PimManagerGetRouteApprovals {
                     $expired = $false
                     try { if (Get-Command Test-PimApprovalRequestExpired -ErrorAction SilentlyContinue) { $expired = [bool](Test-PimApprovalRequestExpired -Request $r -NowUtc $now) } } catch {}
                     $plan = @()
-                    if ((Test-PimApprovalAction -Action "$($r.action)") -eq 'offboard' -and (Get-Command Get-PimOffboardSequencePlan -ErrorAction SilentlyContinue)) {
+                    $wholeSave = Test-PimManagerWholeSaveRequest -Request $r
+                    if (-not $wholeSave -and (Test-PimApprovalAction -Action "$($r.action)") -eq 'offboard' -and (Get-Command Get-PimOffboardSequencePlan -ErrorAction SilentlyContinue)) {
                         try { $plan = @(Get-PimOffboardSequencePlan -Target "$($r.target)" -NowUtc $now) } catch {}
                     }
                     # The person who asked may decide it too, unless a second person is needed for this kind of request.
@@ -16899,6 +18279,7 @@ function Invoke-PimManagerGetRouteApprovals {
                         } elseif (-not $apvOk) { $hNot = "$(if ($apvL) { $apvL.reason })" }
                         $hRows = [bool]($r.PSObject.Properties['detail'] -and $r.detail -and @(@(Get-PimDownlinkValue -Object $r.detail -Key 'rows') | Where-Object { $null -ne $_ }).Count)
                         $held = Get-PimManagerHeldText -Action "$($r.action)" -Requestor "$($r.requestor)" -SecondPerson (-not $rSelf) -AppChange $rApp -PersonOnly $hOnly -HasRows $hRows -Expired $expired -NotYou $hNot
+                        if ($wholeSave -and -not $expired) { $held.why = 'It is one whole save, and it ends the access of an administrator. Nothing of it is saved before the yes, and nothing after a no.' }
                     } catch { $held = $null } }
                     $out.Add([ordered]@{
                         id            = "$($r.id)"
@@ -16914,7 +18295,10 @@ function Invoke-PimManagerGetRouteApprovals {
                         decisionNote  = "$($r.decisionNote)"
                         executedUtc   = "$($r.executedUtc)"
                         expired       = $expired
+                        wholeSave     = $wholeSave
+                        proposal      = $(if ($wholeSave) { "$(Get-PimDownlinkValue -Object $r.detail -Key 'proposal')" } else { '' })
                         sequencePlan  = @($plan)
+                        sensitive     = @(@(if ($wholeSave) { Get-PimDownlinkValue -Object $r.detail -Key 'sensitive' }) | ForEach-Object { "$_" } | Where-Object { $_.Trim() })   # all of them, whole
                         # What this request actually covers, when the maker recorded it (2026-09-22).
                         # An older request has none -- the page says so rather than implying "nothing".
                         items         = @(@(if ($r.PSObject.Properties['detail'] -and $r.detail) { Get-PimDownlinkValue -Object $r.detail -Key 'items' } else { @() }) | ForEach-Object { "$_" } | Where-Object { $_.Trim() })
@@ -16967,7 +18351,7 @@ function Invoke-PimManagerGetRouteGuards {
             # the never-releasable ones are LOCKED with the reason.
             $gHolds = @(); $gRels = @(); $gCat = @(); $gSecond = $false; $gReadErr = $gTripErr; $gAppr = @(); $gStops = @{}
             if (Get-Command Get-PimGuardsView -ErrorAction SilentlyContinue) {
-                try { $gHolds = @(Get-PimGuardHolds -Fresh); $gRels = @(Get-PimGuardReleases) } catch { $gReadErr = "$($_.Exception.Message)" }
+                try { $gHolds = @(Get-PimGuardHolds -Fresh); if (Get-Command Get-PimUnnamedShownHolds -ErrorAction SilentlyContinue) { $gHolds = @(Get-PimUnnamedShownHolds -Holds $gHolds) }; $gRels = @(Get-PimGuardReleases) } catch { $gReadErr = "$($_.Exception.Message)" }
                 try { $gDoc = Get-PimGuardApprovalsDoc; $gAppr = @($gDoc.approvals); $gStops = $gDoc.lastStops } catch { $gReadErr = "$($_.Exception.Message)" }
                 try { $gCat = @(Get-PimGuardsView -Trips $gl -Holds $gHolds -Releases $gRels -Approvals $gAppr -LastStops $gStops) } catch { $gReadErr = "$($_.Exception.Message)" }
                 $gSecond = [bool](Test-PimGuardReleaseSecondPersonOn)
@@ -16982,6 +18366,7 @@ function Invoke-PimManagerGetRouteGuards {
             }
             Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ guards = @($gl); total = @($gl).Count
                 catalog = @($gCat); holds = @($gHolds); releases = @($gRels); secondPerson = $gSecond
+                leaverFirstTime = $(if (Get-Command Get-PimLeaverFirstTimeState -ErrorAction SilentlyContinue) { Get-PimLeaverFirstTimeState } else { $null })
                 canRelease = [bool](Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin'); me = "$((Get-PimManagerRole).identity)"
                 canSetLimits = [bool](Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin'); canSwitchOff = $false
                 approvalLifetimeHours = $(if (Get-Command Get-PimGuardApprovalLifetimeHours -ErrorAction SilentlyContinue) { [int](Get-PimGuardApprovalLifetimeHours) } else { 0 })
@@ -17209,6 +18594,7 @@ function Invoke-PimManagerGetRouteOwnerPeople {
             Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{
                 identity = "$($role.identity)"; departments = @($owned); isAdmin = $isAdmin; all = [bool]$all; reviewCadenceDays = $revCad
                 maxExtendDays = $maxDays; people = @($people); count = @($people).Count
+                accessAfterEndDate = (Get-PimManagerAccessAfterEndDate)   # END-DATE-TRUE-1
                 # review round 1: for an Admin, every department owner with its link state -- an owner "not yet linked" to an
                 # Entra object id holds no owner authority on a hosted Manager until a SuperAdmin corrects the name
                 ownerLinks = $(if ($isAdmin) { try { Get-PimManagerDepartmentOwnerLinks } catch { $null } } else { $null })
@@ -17645,6 +19031,18 @@ function Invoke-PimManagerPostRouteApprovalsDecide {
             # PEOPLE-API-APPROVAL-1 / framework 12.31: an APPLICATION never approves or denies (maker and approver are always
             # distinct principals). The tier map keeps this route off every application allow-list; this is the second wall.
             if ($script:CurrentRequestApp) { Write-JsonResponse -Response $resp -Status 403 -Body @{ error = 'An application can never approve or deny a request.' }; return 403 }
+            $body = Read-RequestJson -Request $req
+            # WAIT-WHOLE-SAVE-1: the person who asked takes the own waiting save back
+            if ("$($body.decision)".Trim() -ieq 'withdraw') {
+                try {
+                    $back = Set-PimManagerSaveWaitBack -Id "$($body.id)".Trim() -By "$((Get-PimManagerRole).identity)"
+                    if (-not $back.ok) { Write-JsonResponse -Response $resp -Status 409 -Body @{ ok = $false; error = "$($back.reason)" }; return 409 }
+                    Write-PimManagerAuditEvent -Action 'approval.request.withdrawn' -Target "$($back.request.target)" -After @{ id = "$($back.request.id)"; by = "$($back.request.requestor)" }
+                    $said = "Taken back. $(Get-PimManagerSaveWaitDropText -Request $back.request)"
+                    try { [void](Remove-PimManagerSaveWaitChanges -Request $back.request) } catch { $said = "Taken back. Nothing was saved, but its changes could not be taken off Pending changes: discard them there. ($($_.Exception.Message))" }
+                    Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; id = "$($back.request.id)"; status = 'Withdrawn'; reason = $said }); return 200
+                } catch { Write-JsonResponse -Response $resp -Status 500 -Body @{ ok = $false; error = "It was not taken back: $($_.Exception.Message)" }; return 500 }
+            }
             if (Test-PimGovernancePreviewBlocked -Response $resp -FlagId 'approvalsPreview' -Surface 'Approvals') { return 409 }
             if (-not (Test-PimManagerRoleAtLeast -Minimum 'Admin')) {
                 Write-JsonResponse -Response $resp -Status 403 -Body @{ error = 'Admin role required to approve or deny a request.' }
@@ -17654,7 +19052,6 @@ function Invoke-PimManagerPostRouteApprovalsDecide {
                 Write-JsonResponse -Response $resp -Status 500 -Body @{ error = 'approval-gate library not loaded' }
                 return 500
             }
-            $body = Read-RequestJson -Request $req
             $apprId   = "$($body.id)".Trim()
             $decision = "$($body.decision)".Trim().ToLowerInvariant()
             $note     = "$($body.note)".Trim()
@@ -17722,7 +19119,7 @@ function Invoke-PimManagerPostRouteApprovalsDecide {
                     $acEx = Invoke-PimManagerAppChangeExecute -Id "$($res.request.id)" -GuardApproval $null
                     $acOut = $null; try { $acOut = $acEx.bodyText | ConvertFrom-Json } catch { $acOut = $null }
                     Write-JsonResponse -Response $resp -Status $(if ([int]$acEx.status -eq 200) { 200 } else { [int]$acEx.status }) -Body ([ordered]@{ ok = ([int]$acEx.status -eq 200); id = "$($res.request.id)"; status = $(if ([int]$acEx.status -eq 200) { 'Executed' } else { 'Approved' })
-                        reason = $(if ([int]$acEx.status -eq 200) { 'approved and saved through the normal commit' } else { 'approved, but the commit did not save it (see commit) -- answer the guard or retry with Execute' }); commit = $acOut })
+                        reason = $(if ([int]$acEx.status -eq 200) { 'approved and saved through the normal commit' } else { Get-PimManagerAppNotSavedText -Commit $acOut }); error = $(if ([int]$acEx.status -eq 200) { '' } else { Get-PimManagerAppNotSavedText -Commit $acOut }); commit = $acOut })
                     return $(if ([int]$acEx.status -eq 200) { 200 } else { [int]$acEx.status })
                 }
                 if ($res.ok -and $adReq -and "$($adReq.action)" -ieq 'admin-delete' -and $decision -eq 'approve' -and $adRow) {
@@ -17749,6 +19146,11 @@ function Invoke-PimManagerPostRouteApprovalsDecide {
                 Write-PimManagerAuditEvent -Action ("approval.request." + $res.status.ToLowerInvariant()) -Target "$($res.request.target)" -After $decAud
                 # framework §12.11f item 2 / PIM 100.144a: the approver's signed token, carried by the commit this approval authorises.
                 if ($decision -eq 'approve') { Save-PimManagerSignedRequest -CommitId ("approval:" + "$($res.request.id)") -Role approver }
+                if (Test-PimManagerWholeSaveRequest -Request $res.request) {
+                    $res.reason = $(if ($decision -eq 'approve') { "Approved. Nothing is saved yet: $($res.request.requestor) presses $(if ("$(Get-PimDownlinkValue -Object $res.request.detail -Key 'proposal')") { 'Save it now at the proposal' } else { 'Commit all' }) once more." } else { "Denied. $(Get-PimManagerSaveWaitDropText -Request $res.request -Whose "$($res.request.requestor)")" })
+                    if ($decision -eq 'deny') { try { [void](Remove-PimManagerSaveWaitChanges -Request $res.request) } catch { $res.reason = "Denied. Nothing was saved, but its changes could not be taken off Pending changes: discard them there. ($($_.Exception.Message))" }
+                        try { Close-PimManagerSaveWaitProposal -Request $res.request } catch { $res.reason = "Denied. Nothing was saved, but the proposal could not be closed: it still reads Approved. ($($_.Exception.Message))" } }
+                }
                 Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; id = "$($res.request.id)"; status = "$($res.status)"; reason = "$($res.reason)" })
                 return 200
             } catch {
@@ -17773,6 +19175,21 @@ function Invoke-PimManagerPostRouteOwnerExtend {
                 Write-PimManagerAuditEvent -Action 'owner.extend' -Target $un -Result 'denied' -After ([ordered]@{ by = "$($role.identity)"; as = $t.as; asked = $newDate; reason = $chk.reason })
                 Write-JsonResponse -Response $resp -Status 400 -Body @{ error = $chk.reason }; return 400
             }
+            # KEEP-NEWER-QUEUE-1: who is being switched off is not kept by the department
+            $extWide = $false; if ($isAdmin) { try { $extScope = Get-PimManagerCallerScope; $extWide = [bool]($extScope -and ($extScope.isSuperAdmin -or -not $extScope.profile)) } catch { $extWide = $false } }
+            $extOff = Get-PimManagerOffboardWaiting -Rows @($row) -Administrator:$extWide
+            if (-not $extOff.known -or $extOff.name) {
+                Write-PimManagerAuditEvent -Action 'owner.extend' -Target $un -Result 'denied' -After ([ordered]@{ by = "$($role.identity)"; as = $t.as; asked = $newDate; reason = $extOff.text })
+                $extCode = $(if ($extOff.known) { 409 } else { 503 }); Write-JsonResponse -Response $resp -Status $extCode -Body ([ordered]@{ ok = $false; gate = 'being-switched-off'; error = $extOff.text }); return $extCode
+            }
+            # KEEP-NEWER-1: an end date somebody else set after the owner read the list is never pushed out by an older page
+            $extState = Get-PimManagerFormFieldState -Read $body -Name 'readDate' -Yours "$($chk.value)" -Now "$($chk.before)"
+            if ($extState -in 'newer', 'not-read') {
+                $extItem = [ordered]@{ key = $un; field = 'the end date'; was = "$($body.readDate)".Trim(); yours = "$($chk.value)"; now = "$($chk.before)"; why = $(if ($extState -eq 'newer') { 'changed' } else { 'not-read' }) }
+                [void](Add-PimManagerWhoEditedAdmin -Row $row -Items @($extItem))
+                Write-PimManagerAuditEvent -Action 'owner.extend' -Target $un -Result 'denied' -After ([ordered]@{ by = "$($role.identity)"; as = $t.as; asked = $newDate; reason = 'the end date was changed after the page had read it; nothing was saved' })
+                Write-JsonResponse -Response $resp -Status 409 -Body (Get-PimManagerFormRefusal -Items @($extItem) -ReadField 'readDate'); return 409
+            }
             $cs = (Get-PimManagerStoreCs)
             if (-not $cs -or -not (Get-Command Set-PimSqlRow -ErrorAction SilentlyContinue)) { Write-JsonResponse -Response $resp -Status 503 -Body @{ error = 'no SQL store is wired in this host -- nothing was changed.' }; return 503 }
             $data = [ordered]@{}
@@ -17783,6 +19200,7 @@ function Invoke-PimManagerPostRouteOwnerExtend {
                 $key = Get-PimStoreRowKey -Base 'Account-Definitions-Admins' -Row ([pscustomobject]$data)
                 if (-not "$key".Trim()) { throw "could not derive the row key for '$un'" }
                 # ONE-PERSON-ONE-ROW-1: only the date goes into the line as it is now, and only when nobody else changed it
+                $jWas = Set-PimCommitJournalContext -Context (New-PimCommitJournalContext -Source $(if ($isAdmin) { 'gui' } else { 'owner' }) -InitiatedBy "$($role.identity)")   # COMMIT-HAS-A-NAME-1: saved at once, under the owner's name; 'owner' = no administrator (Test-PimQueueByAdministrator)
                 $dates = [ordered]@{ AutoDisableDate = $chk.value }; $seen = [ordered]@{ AutoDisableDate = "$($row.AutoDisableDate)" }
                 if ($data.Contains('OffboardDate')) { $dates['OffboardDate'] = ''; $seen['OffboardDate'] = "$($row.OffboardDate)" }
                 if (-not (Update-PimSqlRow -ConnectionString $cs -Entity 'Account-Definitions-Admins' -Key $key -Change $dates -OnlyIf $seen)) {
@@ -17794,11 +19212,11 @@ function Invoke-PimManagerPostRouteOwnerExtend {
                 Write-PimManagerAuditEvent -Action 'owner.extend' -Target $un -Result 'failed' -After @{ error = "$($_.Exception.Message)" }
                 Write-JsonResponse -Response $resp -Status 500 -Body @{ error = "the date could not be saved: $($_.Exception.Message)" }
                 return 500
-            }
+            } finally { [void](Set-PimCommitJournalContext -Context $jWas) }
             Write-PimManagerAuditEvent -Action 'owner.extend' -Target $un -Result 'ok' -Before ([ordered]@{ AutoDisableDate = $chk.before }) `
                 -After ([ordered]@{ AutoDisableDate = $chk.value; by = "$($role.identity)"; as = $t.as; reason = $why })
             Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; userName = $un; before = $chk.before; autoDisableDate = $chk.value
-                note = "Access extended to $($chk.value). PIM applies it on its next run; no one else needs to approve an extension." })
+                note = "The last day is now $($chk.value). PIM applies it on its next run; no one else needs to approve an extension." })
             return 200
 }
 function Invoke-PimManagerPostRouteOwnerKeepRemove {
@@ -18377,6 +19795,8 @@ function Handle-Request {
             try { $dcb = Get-PimManagerDelegatedContext; if ($dcb.isDelegated) { $roleBoot = @{ role = 'Delegated'; identity = $roleBoot.identity; source = $dcb.source; derived = $true } } } catch { }
         }
         try { $roleBoot['accessBootstrap'] = (Get-PimManagerAccessBootstrapState) } catch { }
+        try { $roleBoot['statusCodeNeeded'] = ((Resolve-PimScenarioContext -Scenario (Get-PimActiveScenario)).configVariant -ieq 'msp') } catch { $roleBoot['statusCodeNeeded'] = $false }   # the engine's own test
+        $roleBoot['accessAfterEndDate'] = Get-PimManagerAccessAfterEndDate   # END-DATE-TRUE-1: for the status Revoked in the wizard
         # SIGNIN-SWITCH (3.1.26): a signed-in person whom nobody granted a role (the fail-closed Reader) is offered "Sign in
         # with another account" -- Microsoft's built-in sign-in is in front of every hosted Manager (prompt=select_account)
         try { $roleBoot['noGrant'] = (Test-PimManagerNoGrant -Role $roleBoot); if ($roleBoot['noGrant']) { $roleBoot['switchAccountUrl'] = (Get-PimManagerSwitchAccountUrl) } } catch { }
@@ -18763,7 +20183,10 @@ function Handle-Request {
             if ($method -eq 'PUT' -and $script:CurrentRequestApp) { return (Invoke-PimManagerAppCommit -Base $base -Spec $spec -Response $resp -Body (Remove-PimManagerStandingNote -Body (Read-RequestJson -Request $req))) }
             if ($method -eq 'PUT') {
                 # REQ 93: the commit is ONE function now -- the page and the MCP commit tool run the SAME code and gates.
-                return (Invoke-PimManagerCsvPut -base $base -spec $spec -resp $resp -PutBody (Remove-PimManagerStandingNote -Body (Read-RequestJson -Request $req)))
+                $putBody = Read-RequestJson -Request $req
+                $oldPage = Get-PimManagerOldPageCommitText -Base $base -Body $putBody   # ONE-SAVE-1
+                if ($oldPage) { Write-JsonResponse -Response $resp -Status 409 -Body ([ordered]@{ ok = $false; base = $base; gate = 'old-page'; reloadPage = $true; error = $oldPage }); return 409 }
+                return (Invoke-PimManagerCsvPut -base $base -spec $spec -resp $resp -PutBody (Remove-PimManagerStandingNote -Body $putBody))
             }
             if ($method -eq 'POST' -and $path -match '^/api/(?:csv|data)/[\w\.-]+$') {
                 Write-JsonResponse -Response $resp -Status 405 -Body @{ error = 'method not allowed (did you mean /api/diff/<base>?)' }
@@ -18788,7 +20211,7 @@ function Handle-Request {
         # (person only, tier 3 "who may act without approval"), audited.
         if ($path -eq '/api/settings/support-fix-mode' -and $method -eq 'GET') {
             Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ mode = (Get-PimManagerSupportFixMode); canWrite = [bool](-not $script:CurrentRequestApp -and (Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin'))
-                supportDb = (Get-PimManagerSupportDbAccess -ConnectionString "$script:PimSqlCs"); supportEnd = (Get-PimManagerSupportEnd -ConnectionString "$script:PimSqlCs") })
+                supportDb = (Get-PimManagerSupportDbAccess -ConnectionString "$script:PimSqlCs"); supportEnd = (Get-PimManagerSupportEnd -ConnectionString "$script:PimSqlCs"); supportLast = (Get-PimManagerSupportLast -ConnectionString "$script:PimSqlCs" -NoGroup:([bool]$script:CurrentRequestApp)) })
             return 200
         }
         if ($path -eq '/api/settings/support-fix-mode' -and $method -eq 'PUT') {
@@ -18826,7 +20249,9 @@ function Handle-Request {
             if (-not (Test-PimManagerRoleAtLeast -Minimum 'Reader')) { Write-JsonResponse -Response $resp -Status 403 -Body @{ ok = $false; error = "You have no Manager role -- the staged changes are not shown. $(Get-PimAccessFixHint)" }; return 403 }
             if (-not $script:PimSqlCs) { Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; shared = $false; version = 0; bases = @{}; note = 'no SQL store -- pending changes stay in this browser' }); return 200 }
             try {
-                $doc = (Get-PimSharedPendingView -ConnectionString $script:PimSqlCs -ReadRows { param($b) @(Get-PimSqlRows -ConnectionString $script:PimSqlCs -Entity $b) }).doc
+                $pNow = @{}   # the lines as this very read saw them
+                $doc = (Get-PimSharedPendingView -ConnectionString $script:PimSqlCs -ReadRows { param($b) $pNow[$b] = @(Get-PimSqlRows -ConnectionString $script:PimSqlCs -Entity $b); $pNow[$b] }).doc
+                foreach ($k in @($pNow.Keys)) { if ($doc.bases.ContainsKey($k)) { Add-PimManagerNewerNote -Base "$k" -Changes @($doc.bases[$k].changes) -Stored @($pNow[$k]) } }
             } catch {
                 Write-JsonResponse -Response $resp -Status 500 -Body @{ ok = $false; error = "the shared pending changes could not be read: $($_.Exception.Message)" }
                 return 500
@@ -18848,7 +20273,7 @@ function Handle-Request {
             }
             Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{
                 ok = $true; shared = $true; version = [int]$doc.version; bases = $outBases
-                me = "$((Get-PimManagerRole).identity)"; secondApprover = $mode
+                me = "$((Get-PimManagerRole).identity)"; secondApprover = $mode; waiting = @(Get-PimManagerSaveWaitView)
             })
             return 200
         }
@@ -18866,6 +20291,11 @@ function Handle-Request {
             $sub = @(); if ($pBody -and $pBody.changes) { $sub = @($pBody.changes) }
             $baseVer = -1; if ($pBody -and $null -ne $pBody.baseVersion -and "$($pBody.baseVersion)" -match '^\d+$') { $baseVer = [int]$pBody.baseVersion }
             $who = "$((Get-PimManagerRole).identity)"
+            # UNSAVED-KEPT-1: a page that somebody else opened never sends that person's changes under the name of the one who is signed in now
+            if ($pBody -and "$($pBody.me)".Trim() -and "$($pBody.me)".Trim() -ine $who.Trim()) {
+                Write-JsonResponse -Response $resp -Status 409 -Body @{ ok = $false; gate = 'other-person'; error = 'Somebody else is signed in now than the person who made this change. Nothing was saved.' }
+                return 409
+            }
             # §12.6: the stored admin rows, so the licence cap can judge the staged set as it will judge the commit.
             $pStored = $null
             if ($pBase -eq 'Account-Definitions-Admins') { try { $pStored = @(Get-PimSqlRows -ConnectionString $script:PimSqlCs -Entity $pBase) } catch { $pStored = $null } }
@@ -19472,7 +20902,7 @@ function Handle-Request {
             Write-PimManagerAuditEvent -Action 'settings.approvers.save' -Target 'settings:approvers' -After @{ refused = 'gone'; reason = 'the Approvers directory is retired' } -Result 'refused'
             Write-JsonResponse -Response $resp -Status 410 -Body @{
                 ok = $false; gone = $true
-                error = 'The Approvers directory is retired: nothing used it. Approvals and mail go to a department''s owners -- add the person as an owner of a department on Access > Departments & owners. The names already stored are kept and shown there once; nothing was changed.'
+                error = 'The Approvers directory is retired: nothing used it. Approvals and mail go to a department''s owners -- add the person as an owner of a department on Reviews & controls > Departments & owners. The names already stored are kept and shown there once; nothing was changed.'
             }
             return 410
         }
@@ -19819,16 +21249,46 @@ function Handle-Request {
                         # 🪤 An empty array here would be a full-set DELETE of every department --
                         # and departments carry the owner chain for privileged-access approvals.
                         # Refused, like 'filters'. Clearing is done deliberately in the grid.
-                        if (@($arr).Count -eq 0) {
+                        # KEEP-NEWER-1: the page sends only what was changed, with what it had read ('read') and the names taken away ('removed')
+                        $deptSaysRead = [bool]($body -and $body.PSObject.Properties['read'])
+                        $deptGone = @(if ($deptSaysRead -and $body.PSObject.Properties['removed']) { @($body.removed) | Where-Object { "$_".Trim() } })
+                        if (@($arr | Where-Object { $null -ne $_ }).Count -eq 0 -and -not $deptGone.Count) {
                             Write-JsonResponse -Response $resp -Status 400 -Body @{ error = 'departments cannot be saved empty -- that would remove every department and the approval owner chain with it. Remove them individually in the Advanced grid if that is really the intent.' }
                             return 400
                         }
                         # PIM 100.119: confirm=true approves nothing any more -- a SuperAdmin's guardApproval does.
                         $deptApproval = if ($body -and $body.PSObject.Properties['guardApproval']) { $body.guardApproval } else { $null }
-                        # PIM 100.24: the owners BEFORE the save, so a NEW owner can be told apart. Unreadable = no grant at
-                        # all this time (an empty "before" would make every owner look new).
-                        $deptOwnersBefore = $null; try { $deptOwnersBefore = @(Get-PimManagerDepartments) } catch { $deptOwnersBefore = $null }
-                        $dsave = Save-PimManagerDepartments -Departments $arr -GuardApproval $deptApproval
+                        # PIM 100.24: the owners BEFORE the save, so a NEW owner can be told apart. Unreadable = nothing is saved.
+                        # KEEP-NEWER-1: decided on the lines as they are now, and saved only while they are still those lines
+                        $deptSeen = @(Get-PimSqlRows -ConnectionString (Get-PimManagerStoreCs) -Entity 'PIM-Definitions-Departments')
+                        $deptOwnersBefore = @(Get-PimManagerDepartments -Rows $deptSeen)
+                        $deptPlan = Resolve-PimManagerDepartmentChanges -Now $deptOwnersBefore -Wanted @($arr | Where-Object { $null -ne $_ }) -Read @(if ($deptSaysRead) { @($body.read) | Where-Object { $null -ne $_ } }) -Removed $deptGone -NoRead:(-not $deptSaysRead) -EverListed @(if (-not $deptSaysRead) { (Get-PimManagerDepartmentsEverListed).Keys })
+                        if (@($deptPlan.conflicts).Count) {
+                            $deptKeys = @{}; foreach ($dr in $deptSeen) { $dn = "$(if ("$($dr.Department)".Trim()) { $dr.Department } else { $dr.DepartmentName })".Trim().ToLowerInvariant(); if ($dn -and -not $deptKeys.ContainsKey($dn)) { $deptKeys[$dn] = "$(Get-PimStoreRowKey -Base 'PIM-Definitions-Departments' -Row $dr)" } }
+                            foreach ($dc in @($deptPlan.conflicts)) {
+                                $dk = "$($deptKeys["$($dc.key)".Trim().ToLowerInvariant()])"; if (-not $dk) { continue }
+                                $dw = @(Add-PimManagerWhoChanged -Base 'PIM-Definitions-Departments' -Items @([ordered]@{ key = $dk }))[0]
+                                if ($dw.Contains('by')) { $dc['by'] = $dw['by']; $dc['at'] = $dw['at'] }
+                            }
+                            Write-PimManagerAuditEvent -Action 'settings.departments.save' -Target 'settings:departments' -Result 'refused' -After ([ordered]@{ note = 'a department was changed by somebody else meanwhile; nothing was saved'; departments = @($deptPlan.conflicts | ForEach-Object { "$($_.key): $($_.field)" }) })
+                            $deptWhy = if ($deptSaysRead -and @($deptPlan.conflicts | Where-Object { $_.why -eq 'exists' }).Count) { "there is a department with the name $(@($deptPlan.conflicts | Where-Object { $_.why -eq 'exists' })[0].key) already. Nothing was saved. Read the departments again." }
+                                       elseif (@($deptPlan.conflicts | Where-Object { $_.why -eq 'lines' }).Count) { $deptTwo = @($deptPlan.conflicts | Where-Object { $_.why -eq 'lines' })[0]; "the lines of $($deptTwo.key) name different owners: $($deptTwo.now). Nothing was saved. Read the departments again and choose one." }
+                                       elseif ($deptSaysRead) { "somebody else changed the same department after you read it. $(Get-PimManagerNewerText -Items @($deptPlan.conflicts)) Nothing was saved." }
+                                       else { 'this page was opened before the last update, or the request does not say what it had read, so an older value could take the place of a newer one. Nothing was saved. Reload the page and make your change again.' + " A program sends 'read' too: what it had read before the change." }
+                            Write-JsonResponse -Response $resp -Status 409 -Body ([ordered]@{ ok = $false; gate = 'newer-change'; readField = 'read'; fields = @($deptPlan.conflicts); error = "departments were NOT saved: $deptWhy" })
+                            return 409
+                        }
+                        # TYPED-OWNER-1: a new owner must be a person in the directory; the owners that were there before are not asked about
+                        $deptAccounts = @{}
+                        $deptNo = Get-PimManagerDepartmentOwnerRefusal -Before $deptOwnersBefore -After @($deptPlan.full) -FullList -Sent $arr -Into $deptAccounts
+                        if ($deptNo) {
+                            Write-PimManagerAuditEvent -Action 'settings.departments.save' -Target 'settings:departments' -Result 'refused' -After @{ reason = $deptNo }
+                            Write-JsonResponse -Response $resp -Status 409 -Body ([ordered]@{ ok = $false; gate = 'owner-unknown'; error = $deptNo })
+                            return 409
+                        }
+                        if (@($deptPlan.changed).Count -or @($deptPlan.removed).Count) {
+                            $dsave = Save-PimManagerDepartments -Departments @($deptPlan.changed) -PreserveMissing -Removed @($deptPlan.removed) -All @($deptPlan.full) -SeenRows $deptSeen -GuardApproval $deptApproval -OwnersFound $deptAccounts
+                        } else { $dsave = @{ ok = $true; count = 0; error = ''; ownerWarning = ''; mailNote = '' } }   # everything already is as asked for
                         if (-not $dsave.ok) {
                             # BUG-177 / PIM 100.119: the removal check's refusal is the ask a SuperAdmin answers (409; 403 when
                             # somebody who is not a SuperAdmin sent an approval), not a store failure.
@@ -19838,17 +21298,13 @@ function Handle-Request {
                                 return [int]$dsave.status
                             }
                             $dSt = if ($dsave.status -eq 409) { 409 } else { 503 }
-                            Write-JsonResponse -Response $resp -Status $dSt -Body @{ error = "departments were NOT saved: $($dsave.error)" }
+                            Write-PimManagerAuditEvent -Action 'settings.departments.save' -Target 'settings:departments' -Result $(if ($dsave.unknown) { 'unknown' } else { 'error' }) -After @{ error = "$($dsave.error)" }
+                            Write-JsonResponse -Response $resp -Status $dSt -Body @{ error = "$(if (-not $dsave.unknown) { 'departments were NOT saved: ' })$($dsave.error)"; unknown = [bool]$dsave.unknown }
                             return $dSt
                         }
                         # PIM 100.24 DEPT-OWNER-ACCESS: a new owner's normal account becomes a Manager Reader (unknown users
                         # only; an existing role is never changed); a removed owner keeps the role and is listed.
-                        if ($null -ne $deptOwnersBefore) {
-                            $deptOwnerReaders = Invoke-PimManagerDepartmentOwnerReaders -Body $body -Before $deptOwnersBefore -After $arr
-                        } else {
-                            $deptOwnerReaders = [ordered]@{ enabled = $false; added = @(); known = @(); invalid = @(); removedKeepAccess = @(); summary = ''
-                                                            error = 'departments saved, but the owners before the save could not be read, so no Reader access was added -- add them under Manager access & roles.' }
-                        }
+                        $deptOwnerReaders = Invoke-PimManagerDepartmentOwnerReaders -Body $body -Before $deptOwnersBefore -After @($deptPlan.full)
                     }
                 }
                 $deptOwnerWarn = $(if ($section -eq 'departments' -and $dsave) { "$($dsave.ownerWarning)" } else { '' })
@@ -19874,6 +21330,7 @@ function Handle-Request {
         # server-side $filter) + the PURE planner computes an idempotent upsert
         # (re-import updates, never duplicates; manual depts preserved), then we
         # persist the merged list. SuperAdmin only. Returns created/updated/skipped.
+        # KEEP-NEWER-1: an owner that is there stays; a difference is answered with the list to choose from (409, nothing saved).
         # -------------------------------------------------------------------
         if ($path -eq '/api/settings/departments/import' -and $method -eq 'POST') {
             if (-not (Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin')) {
@@ -19888,7 +21345,9 @@ function Handle-Request {
             $body = Read-RequestJson -Request $req
             $pattern = if ($body -and $body.PSObject.Properties['pattern'] -and "$($body.pattern)".Trim()) { "$($body.pattern)".Trim() } else { (Get-PimManagerDepartmentImportPattern) }
             try {
-                $existing = @(Get-PimManagerDepartments)
+                # KEEP-NEWER-1: planned on these lines, and saved only while the list still holds them
+                $seenDepts = @(Get-PimSqlRows -ConnectionString (Get-PimManagerStoreCs) -Entity 'PIM-Definitions-Departments')
+                $existing = @(Get-PimManagerDepartments -Rows $seenDepts)
                 # GRAPH-PICKER (owner 2026-11-16): the ENGINE reads the Entra groups for the pattern (tenant-cache scope
                 # 'department-import' -> kind 'department-groups'); the page asks again until that read is there (202).
                 $dgRead = Get-PimManagerDepartmentGroupsRead -Pattern $pattern
@@ -19896,25 +21355,41 @@ function Handle-Request {
                     Write-JsonResponse -Response $resp -Status 202 -Body ([ordered]@{ ok = $false; lookupPending = $true; pattern = $pattern; message = "$($dgRead.message)" })
                     return 202
                 }
-                $plan = Get-PimEntraDepartmentImportPlan -Discovered @($dgRead.groups) -Existing $existing -Pattern $pattern
-                # Persist the chosen pattern + the merged department list (engine is the writer).
-                Set-PimManagerSetting -Name 'DepartmentImportPattern' -Value $pattern
+                $found = @($dgRead.groups | Where-Object { "$($_.displayName)".Trim() } | ForEach-Object { [pscustomobject]@{ name = (ConvertTo-PimDepartmentName -GroupName "$($_.displayName)" -Pattern $pattern); owners = @($_.owners); newName = '' } })
+                $plan = Get-PimManagerOwnerImportPlan -Now $existing -Found $found -Take @($body.take | Where-Object { $_ }) -Rows $seenDepts
+                $ask = Get-PimManagerOwnerImportAsk -Plan $plan -Seen "$($body.seen)" -From 'Entra'
+                if ($ask) {
+                    if ($ask.again) { Write-PimManagerAuditEvent -Action 'settings.departments.import' -Target "pattern:$pattern" -Result 'refused' -After @{ note = 'a department was changed after the list was shown; nothing was saved' } }
+                    Write-JsonResponse -Response $resp -Status 409 -Body $ask
+                    return 409
+                }
+                # TYPED-OWNER-1: a new owner must be a person in the directory; the owners that were there before are not asked about
+                $deptAccounts = @{}
+                $deptNo = Get-PimManagerDepartmentOwnerRefusal -Before $existing -After @($plan.full) -Renames @($plan.renamed) -Into $deptAccounts
+                if ($deptNo) {
+                    Write-PimManagerAuditEvent -Action 'settings.departments.import' -Target "pattern:$pattern" -Result 'refused' -After @{ reason = $deptNo }
+                    Write-JsonResponse -Response $resp -Status 409 -Body ([ordered]@{ ok = $false; gate = 'owner-unknown'; error = $deptNo })
+                    return 409
+                }
                 # BUG-142: through the ONE writer, so an import reaches the engine's store too.
                 # BUG-177: an import MERGES -- departments it did not name are kept, every definition column survives.
-                $dsave = Save-PimManagerDepartments -Departments @($plan.departments) -PreserveMissing
-                if (-not $dsave.ok) { Write-JsonResponse -Response $resp -Status $(if ($dsave.approvalRequired) { 409 } else { 503 }) -Body @{ error = "departments were NOT saved: $($dsave.error)"; approvalRequired = [bool]$dsave.approvalRequired; superAdminRequired = [bool]$dsave.approvalRequired }; return $(if ($dsave.approvalRequired) { 409 } else { 503 }) }
-                Write-PimManagerAuditEvent -Action 'settings.departments.import' -Target "pattern:$pattern" -Result 'ok' -After $plan.summary
+                $dsave = if (@($plan.write).Count) { Save-PimManagerDepartments -Departments @($plan.write) -PreserveMissing -Renames @($plan.renames) -All @($plan.full) -SeenRows $seenDepts -OwnersFound $deptAccounts } else { @{ ok = $true; mailNote = '' } }
+                if (-not $dsave.ok) { Write-PimManagerAuditEvent -Action 'settings.departments.import' -Target "pattern:$pattern" -Result $(if ($dsave.unknown) { 'unknown' } else { 'error' }) -After @{ error = "$($dsave.error)" }; $dSt = if ($dsave.approvalRequired -or $dsave.status -eq 409) { 409 } else { 503 }; Write-JsonResponse -Response $resp -Status $dSt -Body @{ error = "$(if (-not $dsave.unknown) { 'departments were NOT saved: ' })$($dsave.error)"; unknown = [bool]$dsave.unknown; approvalRequired = [bool]$dsave.approvalRequired; superAdminRequired = [bool]$dsave.approvalRequired }; return $dSt }
+                Set-PimManagerSetting -Name 'DepartmentImportPattern' -Value $pattern   # only with a save that was made
+                $planSum = [ordered]@{ created = @($plan.created).Count; updated = @($plan.filled).Count + @($plan.changed).Count; skipped = @($plan.kept).Count; renamed = @($plan.renamed).Count; changed = @($plan.changed); filled = @($plan.filled) }
+                Write-PimManagerAuditEvent -Action 'settings.departments.import' -Target "pattern:$pattern" -Result 'ok' -After $planSum
                 # PIM 100.24: an import grants like the page -- new owners become Readers (grantReaderToOwners, default =
                 # the DepartmentOwnersGetReader setting), with a summary of who was added.
-                $afterDepts = @(); try { $afterDepts = @(Get-PimManagerDepartments) } catch { $afterDepts = @($plan.departments) }
+                $afterDepts = @(); try { $afterDepts = @(Get-PimManagerDepartments) } catch { $afterDepts = @($plan.full) }
                 $ownerReaders = Invoke-PimManagerDepartmentOwnerReaders -Body $body -Before $existing -After $afterDepts
                 Write-JsonResponse -Response $resp -Status 200 -Body @{
                     ok       = $true
                     pattern  = $pattern
-                    summary  = $plan.summary
+                    summary  = $planSum
                     created  = @($plan.created)
-                    updated  = @($plan.updated)
-                    skipped  = @($plan.skipped)
+                    updated  = @(@($plan.filled) + @($plan.changed))
+                    skipped  = @($plan.kept)
+                    said     = (Get-PimManagerOwnerImportText -Plan $plan)
                     ownerReaders = $ownerReaders
                     mailNote = "$($dsave.mailNote)"
                     settings = (Get-PimManagerSettingsBundle)
@@ -19936,6 +21411,7 @@ function Handle-Request {
         # an idempotent apply (CSV is authoritative for the rows it carries;
         # departments not named in the CSV are preserved), then we persist the
         # merged list. SuperAdmin only. Returns created/updated/renamed.
+        # KEEP-NEWER-1: an owner or a name that is there stays unless its difference was ticked; nobody named = nothing emptied.
         # -------------------------------------------------------------------
         if ($path -eq '/api/settings/approvers/import' -and $method -eq 'POST') {
             if (-not (Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin')) {
@@ -19954,22 +21430,40 @@ function Handle-Request {
                 return 400
             }
             try {
-                $existing = @(Get-PimManagerDepartments)
-                $plan = Import-PimApproversFromCsv -Csv $csv -Existing $existing
+                $seenDepts = @(Get-PimSqlRows -ConnectionString (Get-PimManagerStoreCs) -Entity 'PIM-Definitions-Departments')   # KEEP-NEWER-1
+                $existing = @(Get-PimManagerDepartments -Rows $seenDepts)
+                $found = @(ConvertFrom-PimApproverCsv -Text $csv | ForEach-Object { [pscustomobject]@{ name = "$($_.department)"; owners = @($_.approvers); newName = "$($_.newName)" } })
+                $plan = Get-PimManagerOwnerImportPlan -Now $existing -Found $found -Take @($body.take | Where-Object { $_ }) -Rows $seenDepts
+                $ask = Get-PimManagerOwnerImportAsk -Plan $plan -Seen "$($body.seen)" -From 'the file'
+                if ($ask) {
+                    if ($ask.again) { Write-PimManagerAuditEvent -Action 'settings.approvers.import' -Target 'csv' -Result 'refused' -After @{ note = 'a department was changed after the list was shown; nothing was saved' } }
+                    Write-JsonResponse -Response $resp -Status 409 -Body $ask
+                    return 409
+                }
+                # TYPED-OWNER-1: a new owner must be a person in the directory; the owners that were there before are not asked about
+                $deptAccounts = @{}
+                $deptNo = Get-PimManagerDepartmentOwnerRefusal -Before $existing -After @($plan.full) -Renames @($plan.renamed) -Into $deptAccounts
+                if ($deptNo) {
+                    Write-PimManagerAuditEvent -Action 'settings.approvers.import' -Target 'csv' -Result 'refused' -After @{ reason = $deptNo }
+                    Write-JsonResponse -Response $resp -Status 409 -Body ([ordered]@{ ok = $false; gate = 'owner-unknown'; error = $deptNo })
+                    return 409
+                }
                 # BUG-142: through the ONE writer, so an import reaches the engine's store too.
                 # BUG-177: merge, keep unnamed departments, and carry a RENAMED department's definition row over.
-                $dsave = Save-PimManagerDepartments -Departments @($plan.departments) -PreserveMissing -Renames @($plan.renamed)
-                if (-not $dsave.ok) { Write-JsonResponse -Response $resp -Status $(if ($dsave.approvalRequired) { 409 } else { 503 }) -Body @{ error = "departments were NOT saved: $($dsave.error)"; approvalRequired = [bool]$dsave.approvalRequired; superAdminRequired = [bool]$dsave.approvalRequired }; return $(if ($dsave.approvalRequired) { 409 } else { 503 }) }
-                Write-PimManagerAuditEvent -Action 'settings.approvers.import' -Target 'csv' -Result 'ok' -After $plan.summary
+                $dsave = if (@($plan.write).Count) { Save-PimManagerDepartments -Departments @($plan.write) -PreserveMissing -Renames @($plan.renames) -All @($plan.full) -SeenRows $seenDepts -OwnersFound $deptAccounts } else { @{ ok = $true; mailNote = '' } }
+                if (-not $dsave.ok) { Write-PimManagerAuditEvent -Action 'settings.approvers.import' -Target 'csv' -Result $(if ($dsave.unknown) { 'unknown' } else { 'error' }) -After @{ error = "$($dsave.error)" }; $dSt = if ($dsave.approvalRequired -or $dsave.status -eq 409) { 409 } else { 503 }; Write-JsonResponse -Response $resp -Status $dSt -Body @{ error = "$(if (-not $dsave.unknown) { 'departments were NOT saved: ' })$($dsave.error)"; unknown = [bool]$dsave.unknown; approvalRequired = [bool]$dsave.approvalRequired; superAdminRequired = [bool]$dsave.approvalRequired }; return $dSt }
+                $planSum = [ordered]@{ created = @($plan.created).Count; updated = @($plan.filled).Count + @($plan.changed).Count; skipped = @($plan.kept).Count; renamed = @($plan.renamed).Count; changed = @($plan.changed); filled = @($plan.filled) }
+                Write-PimManagerAuditEvent -Action 'settings.approvers.import' -Target 'csv' -Result 'ok' -After $planSum
                 # PIM 100.24: a CSV import grants like the page (new owners -> Reader, default ON), with a summary.
-                $afterDepts = @(); try { $afterDepts = @(Get-PimManagerDepartments) } catch { $afterDepts = @($plan.departments) }
+                $afterDepts = @(); try { $afterDepts = @(Get-PimManagerDepartments) } catch { $afterDepts = @($plan.full) }
                 $ownerReaders = Invoke-PimManagerDepartmentOwnerReaders -Body $body -Before $existing -After $afterDepts
                 Write-JsonResponse -Response $resp -Status 200 -Body @{
                     ok       = $true
-                    summary  = $plan.summary
+                    summary  = $planSum
                     created  = @($plan.created)
-                    updated  = @($plan.updated)
+                    updated  = @(@($plan.filled) + @($plan.changed))
                     renamed  = @($plan.renamed)
+                    said     = (Get-PimManagerOwnerImportText -Plan $plan)
                     ownerReaders = $ownerReaders
                     mailNote = "$($dsave.mailNote)"
                     settings = (Get-PimManagerSettingsBundle)
@@ -20089,6 +21583,20 @@ function Handle-Request {
                 license = $after
             })
             return 200
+        }
+
+        # PRO-WITHOUT-LICENCE-WAITS: the button "Request a licence" (Settings > Licence)
+        if ($path -eq '/api/license/request' -and $method -eq 'POST') {
+            $script:lastHeartbeat = Get-Date
+            if (-not (Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin')) {
+                Write-JsonResponse -Response $resp -Status 403 -Body @{ ok = $false; error = 'SuperAdmin role required to request a licence.' }
+                return 403
+            }
+            $who = ''; try { $who = "$((Get-PimManagerRole).identity)" } catch { $who = '' }
+            $r = Request-PimManagerLicence -By $who
+            Write-PimManagerAuditEvent -Action 'settings.license.request' -Target 'settings:License' -Result $(if ([int]$r.status -eq 200) { 'ok' } else { 'refused' }) -After ([ordered]@{ requested = ([int]$r.status -eq 200); reason = "$($r.body.error)" })
+            Write-JsonResponse -Response $resp -Status ([int]$r.status) -Body $r.body
+            return [int]$r.status
         }
 
         # COMMUNITY-CLAIM-ON-YES (owner 2026-11-11): the Community switch "Connect this install to Invardia" (Settings > Licence).
@@ -20450,8 +21958,28 @@ function Handle-Request {
             return 200
         }
         # PIM 100.24 DEPT-OWNER-ACCESS: the default of "Give PIM Manager Reader access (their normal account)" when a
-        # department owner is added (Access > Departments & owners, Get Started, imports). GET (any role) / PUT { enabled }
+        # department owner is added (Reviews & controls > Departments & owners, Get Started, imports). GET (any role) / PUT { enabled }
         # (SuperAdmin), audited. Absent = ON.
+        # TYPED-OWNER-1: which owners are not tied to an account yet, and the administrator's yes (SuperAdmin, audited)
+        if ($path -eq '/api/settings/owner-identities' -and $method -eq 'GET') {
+            $script:lastHeartbeat = Get-Date
+            if (-not (Test-PimManagerRoleAtLeast -Minimum 'Admin')) { Write-JsonResponse -Response $resp -Status 403 -Body @{ error = 'Admin role required to see the owners that are not confirmed.' }; return 403 }
+            $oi = Get-PimManagerOwnersToConfirm; $oi['canConfirm'] = [bool](Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin')
+            $oiSt = if ($oi.ok) { 200 } else { 503 }
+            Write-JsonResponse -Response $resp -Status $oiSt -Body $oi
+            return $oiSt
+        }
+        if ($path -eq '/api/settings/owner-identities/confirm' -and $method -eq 'POST') {
+            $script:lastHeartbeat = Get-Date
+            if (-not (Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin')) { Write-JsonResponse -Response $resp -Status 403 -Body @{ error = 'SuperAdmin role required to confirm an owner.' }; return 403 }
+            $body = Read-RequestJson -Request $req
+            if ($null -eq $body -or -not "$($body.address)".Trim()) { Write-JsonResponse -Response $resp -Status 400 -Body @{ error = 'which owner? (address)' }; return 400 }
+            $oc = Confirm-PimManagerOwner -Address "$($body.address)" -Id "$($body.id)"
+            if ($oc.body.confirmed) { Clear-PimPreflightResult }
+            if ("$($body.id)".Trim()) { Write-PimManagerAuditEvent -Action 'owner.confirm' -Target "$($body.address)" -Result $(if ($oc.body.confirmed) { 'ok' } else { 'refused' }) -After ([ordered]@{ account = "$($body.id)"; reason = "$($oc.body.error)" }) }
+            Write-JsonResponse -Response $resp -Status ([int]$oc.status) -Body $oc.body
+            return [int]$oc.status
+        }
         if ($path -eq '/api/settings/department-owners-reader' -and $method -eq 'GET') {
             $script:lastHeartbeat = Get-Date
             # reviewer F: a store that cannot be read is 500 read-failed -- never 200 enabled=true (the documented default)
@@ -20740,6 +22268,11 @@ function Handle-Request {
                          else { Set-PimGuardLimit -GuardId $glId -Value $glVal -By "$($glRole.identity)" -Role "$($glRole.role)" }
             } catch {
                 $glMsg = "$($_.Exception.Message)"
+                if ($glMsg -like 'SECOND-PERSON --*') {   # GUARD-CHANGE-SECOND-1: a higher limit waits for the second SuperAdmin
+                    $glSt = Get-PimGuardLimitState -GuardId $glId -Fresh
+                    $glAsk = Add-PimManagerGuardChangeRequest -GuardId $glId -Kind 'limit' -From ([int]$glSt.value) -To $(if ($glReset) { [int]$glSt.default } else { [int]$glVal }) -Reset:$glReset -By "$($glRole.identity)" -Role "$($glRole.role)"
+                    Write-JsonResponse -Response $resp -Status $glAsk.status -Body $glAsk.body; return $glAsk.status
+                }
                 Write-PimManagerAuditEvent -Action 'guard.limit' -Target $glId -After ([ordered]@{ value = "$glVal"; reset = $glReset; refused = $glMsg }) -Result 'refused'
                 $glCode = if ($glMsg -like 'REFUSED --*') { 400 } else { 500 }
                 Write-JsonResponse -Response $resp -Status $glCode -Body @{ ok = $false; error = $glMsg }; return $glCode
@@ -20763,7 +22296,7 @@ function Handle-Request {
             $gaCur = @($gaDoc.approvals | Where-Object { $_ -and "$($_.id)" -eq $gaRec -and "$($_.guardId)" -eq $gaId })
             if (-not $gaCur.Count) { Write-JsonResponse -Response $resp -Status 404 -Body @{ ok = $false; error = "no approval $gaRec of $gaId" }; return 404 }
             try {
-                $gaUpd = if ($gaIsApprove -and $method -eq 'POST') { Approve-PimGuardApproval -Approval $gaCur[0] -By "$($gaMe.identity)" -Role "$($gaMe.role)" -NowUtc $gaNow }
+                $gaUpd = if ($gaIsApprove -and $method -eq 'POST') { Approve-PimGuardApproval -Approval $gaCur[0] -By "$($gaMe.identity)" -Role "$($gaMe.role)" -NowUtc $gaNow -AskerStop (Get-PimManagerAskerStop -Name "$($gaCur[0].approvedBy)" -ObjectId "$($gaCur[0].askedByOid)") }
                          elseif (-not $gaIsApprove -and $method -eq 'DELETE') { Revoke-PimGuardApproval -Approval $gaCur[0] -By "$($gaMe.identity)" -Role "$($gaMe.role)" -NowUtc $gaNow }
                          else { throw 'REFUSED -- use POST .../approve or DELETE .../<approvalId>.' }
             } catch { Write-JsonResponse -Response $resp -Status 409 -Body @{ ok = $false; error = "$($_.Exception.Message)" }; return 409 }
@@ -20788,12 +22321,51 @@ function Handle-Request {
             if (-not (Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin')) { Write-JsonResponse -Response $resp -Status 403 -Body @{ error = 'SuperAdmin role required to change who must approve a guard release.' }; return 403 }
             $body = Read-RequestJson -Request $req
             if ($null -eq $body -or -not $body.PSObject.Properties['enabled']) { Write-JsonResponse -Response $resp -Status 400 -Body @{ error = 'enabled (true / false) is required' }; return 400 }
-            $before = $null; try { $before = Get-PimManagerSettingObject -Name 'GuardReleaseSecondPerson' } catch { $before = $null }
-            $val = [ordered]@{ enabled = [bool]$body.enabled; by = "$((Get-PimManagerRole).identity)"; atUtc = [datetime]::UtcNow.ToString('o') }
-            try { Set-PimManagerSettingObject -Name 'GuardReleaseSecondPerson' -Value $val }
+            $spMe = Get-PimManagerRole; $spOn = [bool]$body.enabled; $spAlone = ''
+            # GUARD-CHANGE-SECOND-1: from on to off waits for a second SuperAdmin, unless it is known that nobody else who can sign in was SuperAdmin in the last 72 hours
+            if (-not $spOn -and (Test-PimGuardReleaseSecondPersonOn)) {
+                $spWay = Resolve-PimGuardSecondPersonOff -People (Get-PimManagerSuperAdminPeople)
+                if (-not $spWay.alone) {
+                    $spAsk = Add-PimManagerGuardChangeRequest -GuardId 'guards.second-person' -Kind 'second-person' -From 'on' -To 'off' -By "$($spMe.identity)" -Role "$($spMe.role)" -Reason $spWay.why
+                    if ($spAsk.status -eq 200) { $spAsk.body['enabled'] = $true }
+                    Write-JsonResponse -Response $resp -Status $spAsk.status -Body $spAsk.body; return $spAsk.status
+                }
+                $spAlone = $spWay.why
+            }
+            try { Set-PimManagerGuardSecondPerson -Enabled $spOn -By "$($spMe.identity)" -Alone $spAlone }
             catch { Write-JsonResponse -Response $resp -Status 500 -Body @{ error = "the setting was NOT saved: $($_.Exception.Message)" }; return 500 }
-            Write-PimManagerAuditEvent -Action 'settings.guard-release-second-person' -Target 'GuardReleaseSecondPerson' -Before $before -After $val -Result 'ok'
-            Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; enabled = [bool]$body.enabled })
+            $spNote = ''
+            if ($spAlone) {
+                $spMail = Send-PimManagerCompanyNotice -Title 'The second person for a release was switched off' -Detail "$($spMe.identity) switched 'Second person for a release' off on Operations > Guards, without a second SuperAdmin. $spAlone One SuperAdmin can now release what a guard holds back."
+                $spNote = "Switched off. $spAlone $($spMail.note)"
+                Write-PimManagerAuditEvent -Action 'settings.guard-release-second-person.mail' -Target 'GuardReleaseSecondPerson' -After $spMail -Result $(if ($spMail.handedOver) { 'ok' } else { 'refused' })
+            }
+            Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; enabled = $spOn; note = $spNote })
+            return 200
+        }
+        # LEAVER-FIRST-TIME-AUTO-1: accounts in the own Active Directory seen for the first time -- 'ask' (default) or 'auto'. GET any role, PUT SuperAdmin, audited.
+        if ($path -eq '/api/settings/guard-leaver-first-time' -and $method -eq 'GET') {
+            $script:lastHeartbeat = Get-Date
+            $lf = Get-PimLeaverFirstTimeState
+            Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ choice = $lf.choice; known = $lf.known; by = $lf.by; atUtc = $lf.atUtc; canWrite = [bool](Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin') })
+            return 200
+        }
+        if ($path -eq '/api/settings/guard-leaver-first-time' -and $method -eq 'PUT') {
+            $script:lastHeartbeat = Get-Date
+            if (-not (Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin')) { Write-JsonResponse -Response $resp -Status 403 -Body @{ error = 'SuperAdmin role required to change whether accounts are switched off without asking.' }; return 403 }
+            $body = Read-RequestJson -Request $req
+            $choice = if ($null -ne $body -and $body.PSObject.Properties['choice'] -and $body.choice -is [string]) { $body.choice } else { '' }
+            if ($choice -cnotin @('ask', 'auto')) { Write-JsonResponse -Response $resp -Status 400 -Body @{ error = "choice must be 'ask' or 'auto'. Nothing was saved." }; return 400 }
+            try { Set-PimManagerLeaverFirstTime -Choice $choice -By "$((Get-PimManagerRole).identity)" }
+            catch {
+                if ("$($_.Exception.Message)" -like 'SECOND-PERSON --*') {   # GUARD-CHANGE-SECOND-1
+                    $lfAsk = Add-PimManagerGuardChangeRequest -GuardId 'engine.disable-guard' -Kind 'leaver-first-time' -From 'ask' -To 'auto' -By "$((Get-PimManagerRole).identity)" -Role "$((Get-PimManagerRole).role)"
+                    Write-JsonResponse -Response $resp -Status $lfAsk.status -Body $lfAsk.body; return $lfAsk.status
+                }
+                $lfWhy = "$($_.Exception.Message)"
+                Write-PimManagerFailedSave -Action 'settings.guard-leaver-first-time' -Target (Get-PimLeaverFirstTimeSettingName) -After ([ordered]@{ choice = $choice; error = $lfWhy })
+                Write-JsonResponse -Response $resp -Status 500 -Body @{ error = "the setting was NOT saved: $lfWhy" }; return 500 }
+            Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; choice = $choice })
             return 200
         }
         # §100.57: the pending-actions reminder to the SuperAdmins (pim.Settings 'PendingReminders') -- GET any role (+ the
@@ -20891,7 +22463,9 @@ function Handle-Request {
             } catch { Write-Host ("  [net] as-built PDF client gone before response written: {0}" -f $_.Exception.Message) -ForegroundColor DarkGray }
             return 200
         }
-        # POST /api/guards/<guardId>/release { scope, planHash, mode: one-run|until, untilUtc, reason } -- SuperAdmin, audited.
+        # POST /api/guards/<guardId>/release { scope, planHash, mode: one-run|until|always, untilUtc, reason } -- SuperAdmin, audited.
+        #   always (LEAVER-FIRST-TIME-AUTO-1): one run, and the setting GuardLeaverFirstTime goes to 'auto'. Only for a hold of accounts seen for the first time.
+        #   With the second-person rule on, the setting changes when the second person approves, not before.
         # POST /api/guards/<guardId>/release/<releaseId>/approve -- the second person (a DIFFERENT SuperAdmin), audited.
         # DELETE /api/guards/<guardId>/release/<releaseId> -- revoke, SuperAdmin, audited.
         if ($path -match '^/api/guards/([a-z0-9][a-z0-9.-]{0,99})/release(?:/([0-9a-fA-F-]{36})(/approve)?)?$' -and $method -in @('POST', 'DELETE')) {
@@ -20903,17 +22477,49 @@ function Handle-Request {
             $now = [datetime]::UtcNow
             # Read once, write with compare-and-set: an engine run that consumed a release in between is never overwritten.
             $relText = $null
-            try { $relText = Get-PimGuardStoreText -Name 'GuardReleases'; $all = @(Complete-PimGuardSameYes -Releases @(ConvertFrom-PimGuardList -Value $relText -Prop 'releases')) }
+            try { $relText = Get-PimGuardStoreText -Name 'GuardReleases'; $all = @(ConvertFrom-PimGuardReleaseText -Text $relText) }
             catch { Write-JsonResponse -Response $resp -Status 500 -Body @{ error = "the releases could not be read: $($_.Exception.Message)" }; return 500 }
             $changedMeanwhile = 'The guard releases changed while you were saving (an engine run may have used one). Reload the Guards page and try again.'
             if ($method -eq 'POST' -and -not $rId) {
                 $body = Read-RequestJson -Request $req
                 if ($null -eq $body) { Write-JsonResponse -Response $resp -Status 400 -Body @{ error = 'a JSON body is required' }; return 400 }
                 $scope = "$($body.scope)".Trim(); $mode = "$($body.mode)".Trim().ToLowerInvariant(); if (-not $mode) { $mode = 'one-run' }
-                if ($mode -notin @('one-run', 'until')) { Write-JsonResponse -Response $resp -Status 400 -Body @{ error = "mode must be 'one-run' or 'until'" }; return 400 }
+                if ($mode -notin @('one-run', 'until', 'always')) { Write-JsonResponse -Response $resp -Status 400 -Body @{ error = "mode must be 'one-run', 'until' or 'always'" }; return 400 }
                 $hold = $null; try { $hold = Get-PimGuardHold -Holds @(Get-PimGuardHolds -Fresh) -GuardId $gId -Scope $scope } catch { $hold = $null }
+                if ($gId -ceq (Get-PimUnnamedGuardId)) {   # EMERGENCY-UNNAMED-1: one account at a time, for 24 hours: whatever PIM Manager does with it in that time
+                    $hold = if ($hold) { New-PimUnnamedHold -List @($hold.accounts) -Only "$($body.item)".Trim() -NowUtc $now -Scope "$($hold.scope)" }
+                    if (-not $hold -or -not "$($body.item)".Trim()) {
+                        $no = 'This account does not wait any more. Reload the page.'
+                        Write-PimManagerAuditEvent -Action 'guard.release.approve' -Target $gId -After @{ scope = $scope; item = "$($body.item)"; reason = "$($body.reason)"; why = $no } -Result 'refused'
+                        Write-JsonResponse -Response $resp -Status 409 -Body @{ ok = $false; error = $no }; return 409
+                    }
+                    $mode = 'until'
+                    foreach ($bp in @(@('planHash', $hold.planHash), @('untilUtc', $now.AddHours(24).ToString('o')))) { $body | Add-Member -NotePropertyName $bp[0] -NotePropertyValue $bp[1] -Force }
+                }
+                $always = ($mode -eq 'always'); $needSecond = [bool](Test-PimGuardReleaseSecondPersonOn)
+                if ($always) {
+                    $no = if (-not (Test-PimLeaverFirstTimeHold -Hold $hold)) { "REFUSED -- 'Always' is only for accounts that PIM Manager sees in your own Active Directory for the first time. Nothing was released or changed." }
+                          elseif ("$($body.reason)".Trim().Length -lt 10) { 'REFUSED -- a reason of at least 10 characters is required.' } else { '' }
+                    if ($no) {
+                        $code = if ($no -match 'reason of at least') { 400 } else { 409 }
+                        Write-PimManagerAuditEvent -Action 'guard.release.approve' -Target $gId -After @{ scope = $scope; planHash = "$($body.planHash)"; mode = $mode; reason = "$($body.reason)"; why = $no } -Result 'refused'
+                        Write-JsonResponse -Response $resp -Status $code -Body @{ ok = $false; error = $no }; return $code
+                    }
+                    $mode = 'one-run'
+                }
                 # ONE-YES-ONE-LIST-1: pressed again for a list that has its yes, or whose yes a run just used: say that, store nothing.
                 $had = Get-PimGuardYesAnswer -Releases $all -GuardId $gId -Scope $scope -PlanHash "$($body.planHash)" -Hold $hold -Mode $mode -NowUtc $now
+                if ($had -and $always -and -not $needSecond) {   # the list has its yes already: only the setting is new
+                    try { Set-PimManagerLeaverFirstTime -Choice 'auto' -By $me -Reason "$($body.reason)".Trim() -ReleaseId "$($had.release.id)" }
+                    catch { Write-JsonResponse -Response $resp -Status 500 -Body @{ ok = $false; error = "The setting was NOT saved: $($_.Exception.Message)" }; return 500 }
+                    Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; already = $had.state; release = $had.release; always = $true; note = "$($had.note) From now on such accounts are switched off without asking." })
+                    return 200
+                }
+                if ($had -and $always) {
+                    $no = 'This list already has a yes, so nothing was added and the setting was not changed. Change it next to the limit on this page.'
+                    Write-PimManagerAuditEvent -Action (Get-PimGuardReleaseAuditAction -Release $had.release) -Target $gId -After @{ scope = $scope; planHash = "$($body.planHash)"; mode = 'always'; releaseId = "$($had.release.id)"; why = $no } -Result 'refused'
+                    Write-JsonResponse -Response $resp -Status 409 -Body @{ ok = $false; error = $no }; return 409
+                }
                 if ($had) {
                     Write-PimManagerAuditEvent -Action (Get-PimGuardReleaseAuditAction -Release $had.release) -Target $gId -After @{ scope = $scope; planHash = "$($body.planHash)"; mode = $mode; releaseId = "$($had.release.id)"; why = "$($had.note)" } -Result 'refused'
                     Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; already = $had.state; release = $had.release; note = $had.note })
@@ -20921,7 +22527,10 @@ function Handle-Request {
                 }
                 try {
                     $rec = New-PimGuardRelease -GuardId $gId -Scope $scope -PlanHash "$($body.planHash)" -Hold $hold -Mode $mode -UntilUtc $body.untilUtc -Reason "$($body.reason)" `
-                        -By $me -Role $myRole -SecondPerson ([bool](Test-PimGuardReleaseSecondPersonOn)) -NowUtc $now
+                        -By $me -Role $myRole -SecondPerson $needSecond -NowUtc $now
+                    Add-PimManagerAskerId -Record $rec
+                    if ($always) { $rec | Add-Member -NotePropertyName always -NotePropertyValue $true }
+                    if ($gId -ceq (Get-PimUnnamedGuardId)) { $rec | Add-Member -NotePropertyName account -NotePropertyValue "$($hold.items[0])" }   # who it is, for the list of releases
                 } catch {
                     $msg = "$($_.Exception.Message)"
                     $code = if ($msg -match 'does not match|holds nothing') { 409 } else { 400 }
@@ -20933,14 +22542,20 @@ function Handle-Request {
                 catch { Write-JsonResponse -Response $resp -Status 500 -Body @{ ok = $false; error = "the release was NOT stored: $($_.Exception.Message)" }; return 500 }
                 if ([int]$w -ne 1) { Write-JsonResponse -Response $resp -Status 409 -Body @{ ok = $false; error = $changedMeanwhile }; return 409 }
                 Write-PimManagerAuditEvent -Action (Get-PimGuardReleaseAuditAction -Release $rec) -Target $gId -After $rec -Result 'ok'
+                if ($always -and "$($rec.status)" -eq 'active') {
+                    try { Set-PimManagerLeaverFirstTime -Choice 'auto' -By $me -Reason "$($rec.reason)" -ReleaseId "$($rec.id)" }
+                    catch { Write-JsonResponse -Response $resp -Status 500 -Body @{ ok = $false; release = $rec; error = "This list is released for one run, but the setting was NOT saved: $($_.Exception.Message). Set it next to the limit on this page." }; return 500 }
+                    Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; release = $rec; always = $true; note = 'Released for the next run. From now on such accounts are switched off without asking.' })
+                    return 200
+                }
                 Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; release = $rec
-                    note = $(if ("$($rec.status)" -eq 'pending') { 'Waiting for a second SuperAdmin to approve it (Guards page).' } elseif ($rec.mode -eq 'one-run') { 'Released for the next run that holds exactly this plan.' } else { "Released until $($rec.expiresUtc) for exactly this plan." }) })
+                    note = $(if ($always) { 'Waiting for a second SuperAdmin to approve it (Guards page). Then the list is released, and later accounts like these are switched off without asking.' } elseif ("$($rec.status)" -eq 'pending') { 'Waiting for a second SuperAdmin to approve it (Guards page).' } elseif ($gId -ceq (Get-PimUnnamedGuardId)) { "$($rec.account) is let go for 24 hours. The next run does what your lists say." } elseif ($rec.mode -eq 'one-run') { 'Released for the next run that holds exactly this plan.' } else { "Released until $($rec.expiresUtc) for exactly this plan." }) })
                 return 200
             }
             $cur = @($all | Where-Object { "$($_.id)" -eq $rId -and "$($_.guardId)" -eq $gId })
             if (-not $cur.Count) { Write-JsonResponse -Response $resp -Status 404 -Body @{ ok = $false; error = "no release $rId of $gId" }; return 404 }
             try {
-                $upd = if ($isApprove -and $method -eq 'POST') { Approve-PimGuardRelease -Release $cur[0] -By $me -Role $myRole -NowUtc $now }
+                $upd = if ($isApprove -and $method -eq 'POST') { Approve-PimGuardRelease -Release $cur[0] -By $me -Role $myRole -NowUtc $now -AskerStop (Get-PimManagerAskerStop -Name "$($cur[0].createdBy)" -ObjectId "$($cur[0].askedByOid)") }
                        elseif (-not $isApprove -and $method -eq 'DELETE') { Revoke-PimGuardRelease -Release $cur[0] -By $me -Role $myRole -NowUtc $now }
                        else { throw 'REFUSED -- use POST .../approve or DELETE .../<releaseId>.' }
             } catch {
@@ -20952,6 +22567,28 @@ function Handle-Request {
             catch { Write-JsonResponse -Response $resp -Status 500 -Body @{ ok = $false; error = "NOT stored: $($_.Exception.Message)" }; return 500 }
             if ([int]$w -ne 1) { Write-JsonResponse -Response $resp -Status 409 -Body @{ ok = $false; error = $changedMeanwhile }; return 409 }
             Write-PimManagerAuditEvent -Action $(if ($isApprove) { 'guard.release.approve' } else { 'guard.release.revoke' }) -Target $gId -Before $cur[0] -After $upd -Result 'ok'
+            if ($isApprove -and $upd.PSObject.Properties['always'] -and $upd.always -eq $true -and $gId -eq 'engine.disable-guard' -and "$($upd.scope)" -ieq 'HybridAd') {   # the second yes also covers the setting
+                try { Set-PimManagerLeaverFirstTime -Choice 'auto' -By "$($upd.createdBy)" -ApprovedBy $me -Reason "$($upd.reason)" -ReleaseId $rId }
+                catch { Write-JsonResponse -Response $resp -Status 500 -Body @{ ok = $false; release = $upd; error = "The list is released, but the setting was NOT saved: $($_.Exception.Message). Set it next to the limit on this page." }; return 500 }
+            }
+            if ($isApprove -and (Test-PimGuardChange -Release $upd)) {   # GUARD-CHANGE-SECOND-1: the second yes makes the change, under the name of who asked and who approved
+                try {
+                    if ("$($upd.change.kind)" -ceq 'limit') {
+                        $chArgs = @{ GuardId = $gId; By = "$($upd.createdBy)"; Role = $myRole; ApprovedBy = $me; ExpectedNow = [int]$upd.change.from }
+                        $chRes = if ($upd.change.reset -eq $true) { Set-PimGuardLimit @chArgs -Value $null -Reset } else { Set-PimGuardLimit @chArgs -Value ([int]$upd.change.to) }
+                        Write-PimManagerAuditEvent -Action 'guard.limit' -Target $gId -Before ([ordered]@{ value = [int]$chRes.before.value; source = "$($chRes.before.source)" }) `
+                            -After ([ordered]@{ value = [int]$chRes.after.value; source = "$($chRes.after.source)"; askedBy = "$($upd.createdBy)"; approvedBy = $me; releaseId = $rId }) -Result 'ok'
+                    } elseif ("$($upd.change.kind)" -ceq 'second-person') { Set-PimManagerGuardSecondPerson -Enabled $false -By "$($upd.createdBy)" -ApprovedBy $me -ReleaseId $rId }
+                    else { Set-PimManagerLeaverFirstTime -Choice 'auto' -By "$($upd.createdBy)" -ApprovedBy $me -ReleaseId $rId }
+                } catch {
+                    $chMsg = "$($_.Exception.Message)"
+                    Write-PimManagerAuditEvent -Action $(switch -CaseSensitive ("$($upd.change.kind)") { 'limit' { 'guard.limit' } 'second-person' { 'settings.guard-release-second-person' } default { 'settings.guard-leaver-first-time' } }) -Target $gId -After ([ordered]@{ change = $upd.change; releaseId = $rId; refused = $chMsg }) -Result 'refused'
+                    $chCode = if ($chMsg -like 'REFUSED --*') { 409 } else { 500 }
+                    Write-JsonResponse -Response $resp -Status $chCode -Body @{ ok = $false; release = $upd; error = "Your yes is used, but nothing was changed. $chMsg" }; return $chCode
+                }
+                Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; release = $upd; note = "Approved and changed: $(Get-PimGuardChangeText -Release $upd)." })
+                return 200
+            }
             Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; release = $upd })
             return 200
         }
@@ -22305,7 +23942,8 @@ function Handle-Request {
                 return 503
             }
             $bgs = Get-PimBreakGlassAccountStatus -ConnectionString "$($script:PimSqlCs)" -NoCache
-            $bgSource = if (-not $bgs.storeConfigured) { 'no-store' } elseif (-not $bgs.storeOk) { 'unreadable' } else { 'sql' }
+            # the row itself was read = the list can be shown and saved; whether an empty one is on record is said beside it (EMERGENCY-UNNAMED-1)
+            $bgSource = if (-not $bgs.storeConfigured) { 'no-store' } elseif (-not $bgs.rowRead) { 'unreadable' } else { 'sql' }
             $bgReq = $null; $bgReqErr = ''
             if ("$($script:PimSqlCs)".Trim()) {
                 try { $bgReq = Get-PimManagerBreakGlassRequestView } catch { $bgReqErr = "the pending break-glass change request could not be read: $($_.Exception.Message)" }
@@ -22315,9 +23953,11 @@ function Handle-Request {
                 legacyAccounts    = @($bgs.legacyAccounts)
                 effectiveAccounts = @($bgs.accounts)
                 source            = $bgSource
-                storeOk           = [bool]$bgs.storeOk
-                error             = "$($bgs.error)"
-                listHash          = $(if ($bgs.storeOk) { Get-PimBreakGlassListHash -Accounts @($bgs.storeAccounts) } else { '' })
+                storeOk           = [bool]$bgs.rowRead
+                error             = $(if ($bgs.rowRead) { '' } else { "$($bgs.error)" })
+                listState         = "$($bgs.listState)"
+                stateNote         = $(if ($bgs.rowRead -and "$($bgs.listState)" -eq 'unknown') { $bgWhy = "$($bgs.error)"; "$($bgWhy.Substring(0, 1).ToUpperInvariant())$($bgWhy.Substring(1)). Until then PIM Manager treats every account as an emergency account and switches nobody off." } elseif ("$($bgs.listState)" -eq 'empty') { 'No emergency account is named. Until you name one, PIM Manager changes nothing by itself on a person who is Global Administrator without an end.' } else { '' })
+                listHash          = $(if ($bgs.rowRead) { Get-PimBreakGlassListHash -Accounts @($bgs.storeAccounts) } else { '' })
                 makerChecker      = [bool](-not (Get-PimManagerBreakGlassSelfApprove))     # fail-closed
                 selfApprove       = [bool](Get-PimManagerBreakGlassSelfApprove)
                 me                = "$((Get-PimManagerRole).identity)"
@@ -23049,6 +24689,12 @@ function Handle-Request {
                     $body.message = 'The update state could not be read: this Manager has no SQL store wired, ' +
                                     'so the ring this environment is on is not known here.'
                 }
+                # DATABASE-LOOK-1: what the last look at the database found is said beside the result of the update, as on Health: databaseWaits when a part
+                # of the update waits for it, databaseFound when everything went on
+                if ($body.readable) {
+                    $body['databaseWaits'] = ''; $body['databaseFound'] = ''
+                    try { $dlN = Get-PimManagerDatabaseLookNotice; if ($dlN) { $body[$(if ($dlN.waits) { 'databaseWaits' } else { 'databaseFound' })] = "$($dlN.text)" } } catch { $body['databaseWaits'] = 'It could not be read whether something in the database holds a part of the update.' }
+                }
                 # IMAGE-JOB-SHOWN-1: the job that installs Microsoft's security updates, from the same stored record
                 if (Get-Command Get-PimImageJobView -ErrorAction SilentlyContinue) { $body['imageJob'] = Get-PimImageJobView -Record $rec }
                 # CR4 GUARD-STRICT (framework §12.11b item 4): the header shows "Guard mode: Strict" to SuperAdmins
@@ -23341,12 +24987,18 @@ function Handle-Request {
                 Write-JsonResponse -Response $resp -Status ([int]$tapV.status) -Body ([ordered]@{ ok = $false; error = "$($tapV.reason)"; code = "$($tapV.code)" })
                 return [int]$tapV.status
             }
+            # ADMIN-FULL-ADDRESS-1: a pass is for the account at a full address; said here at once, and the engine refuses it too
+            if ($upn -notmatch '@') {
+                Write-JsonResponse -Response $resp -Status 409 -Body @{ error = (Get-PimAdminNoAddressPassText); code = 'no-address' }
+                return 409
+            }
             # ADMIN-EXISTING-ACCOUNT (b): never a TAP for an existing office account -- said plainly, before anything else.
             $__exTapRows = @(); try { $__exTapRows = @((Read-PimRows 'Account-Definitions-Admins').rows) } catch { $__exTapRows = @() }
             if (@($__exTapRows | Where-Object { "$($_.UserPrincipalName)".Trim() -ieq $upn -and (Test-PimManagerAdminIsExistingAccount -Row $_) }).Count) {
                 Write-JsonResponse -Response $resp -Status 409 -Body @{ error = "'$upn' is an existing account (office user) -- PIM issues it no Temporary Access Pass; it signs in with its own credentials."; code = 'existing-account' }
                 return 409
             }
+            Reset-PimManagerDepartmentOwnerIndex   # PASS-AS-ORDERED-1: the order names the owners as they are now
             $row = @(Get-PimAdminTapState | Where-Object { $_.userPrincipalName -eq $upn })
             if (-not $row.Count) {
                 Write-JsonResponse -Response $resp -Status 404 -Body @{ error = $tapUnknown }
@@ -23717,6 +25369,11 @@ function Handle-Request {
                 ring                 = 'Ring'
                 target               = 'Target'
             }
+            # KEEP-NEWER-1: how a person reads these fields, for the refusal
+            $fieldLabel = @{ autoDisableDate = 'Auto-disable date'; displayName = 'Display name'; department = 'Department'; company = 'Company'; forwardMailsToContact = 'Forward mail'; mailForwardAddress = 'Office user email address'
+                             rfaMode = 'Request for authorization'; contactEmail = 'RFA PIN e-mail'; managementMode = 'Sync to managed tenants'; ring = 'Ring'; target = 'Per-admin target' }
+            $formRead = if ($bodyIn.PSObject.Properties['read']) { $bodyIn.read } else { $null }
+            $newer = [System.Collections.Generic.List[object]]::new()
             $changes = [ordered]@{}
             $before  = [ordered]@{}
             foreach ($k in $editable.Keys) {
@@ -23730,8 +25387,23 @@ function Handle-Request {
                     elseif ($new -match '(?i)^(false|no|0)$') { $new = 'FALSE' }
                 }
                 if ($new -ceq $old) { continue }
+                # KEEP-NEWER-1: compared with the line as the page SHOWS it (an end date can still stand in the old column)
+                $endPlan = if ($k -eq 'autoDisableDate') { Get-PimAdminAutoDisableDate -Row $row } else { $null }
+                $shown = if ($endPlan) { "$($endPlan.value)".Trim() } else { $old }
+                $state = Get-PimManagerFormFieldState -Read $formRead -Name $k -Yours $new -Now $shown
+                if ($state -in 'newer', 'not-read') {
+                    $newer.Add([ordered]@{ key = $upn; field = $(if ($fieldLabel[$k]) { $fieldLabel[$k] } else { $k }); was = $(if ($state -eq 'newer') { "$($formRead.$k)".Trim() } else { '' }); yours = $new; now = $shown; why = $(if ($state -eq 'newer') { 'changed' } else { 'not-read' }) })
+                    continue
+                }
+                if ($state -ne 'write' -and -not ($endPlan -and $endPlan.conflict)) { continue }   # not changed by this person; two end dates on one line become one
                 $changes[$col] = $new
                 $before[$col]  = $old
+            }
+            if ($newer.Count) {
+                [void](Add-PimManagerWhoEditedAdmin -Row $row -Items $newer.ToArray())
+                Write-PimManagerAuditEvent -Action 'admin.modify' -Target $upn -Result 'denied' -After ([ordered]@{ fields = @($newer | ForEach-Object { $_.field }); by = "$($role.identity)"; reason = 'changed by somebody else after the page had read it; nothing was saved' })
+                Write-JsonResponse -Response $resp -Status 409 -Body (Get-PimManagerFormRefusal -Items $newer.ToArray())
+                return 409
             }
             # 🔴 VALIDATE AT THE POINT OF ENTRY (operator, 2026-09-12: the edit form showed "true" in the
             # forwarding-email field). The fields were free text, so a flag's value was accepted as an
@@ -23777,9 +25449,9 @@ function Handle-Request {
                 # A department decides who approves and who is mailed, so it must be one the owner
                 # chain can resolve. Only enforced when departments are defined at all.
                 $known = @()
-                try { $known = @(Get-PimManagerDepartments | ForEach-Object { "$($_.name)".Trim() } | Where-Object { $_ }) } catch { }
-                if ($known.Count -and -not ($known | Where-Object { $_ -ieq "$($changes['Department'])" })) {
-                    $badField = "Department '$($changes['Department'])' is not defined. Add it under Access -> Departments & owners, or pick an existing one."
+                try { $known = @(Get-PimManagerDepartments | ForEach-Object { "$($_.name)".Trim() } | Where-Object { $_ }) } catch { $badField = 'The departments could not be read, so nothing was changed. Try again.' }
+                if (-not $badField -and $known.Count -and -not ($known | Where-Object { $_ -ieq "$($changes['Department'])" })) {
+                    $badField = "Department '$($changes['Department'])' is not defined. Add it under Reviews & controls > Departments & owners, or pick an existing one."
                 }
             }
             # 68.6 row 35: the downlink definition. Mode is local|msp, Ring is blank or a ring number,
@@ -23894,6 +25566,8 @@ function Handle-Request {
             try {
                 $key = Get-PimStoreRowKey -Base 'Account-Definitions-Admins' -Row ([pscustomobject]$data)
                 if (-not "$key".Trim()) { throw "could not derive the row key for '$upn'" }
+                # COMMIT-HAS-A-NAME-1: what a person saves at once, without Pending changes, stands in the commit history under that person's name
+                $jWas = Set-PimCommitJournalContext -Context (New-PimCommitJournalContext -Source 'gui' -InitiatedBy "$($role.identity)")
                 # ONE-PERSON-ONE-ROW-1: only the changed fields go into the line as it is now, and only when nobody else changed these same fields
                 if (-not (Update-PimSqlRow -ConnectionString $cs -Entity 'Account-Definitions-Admins' -Key $key -Change $changes -OnlyIf $before)) {
                     Write-PimManagerAuditEvent -Action 'admin.modify' -Target $upn -Result 'denied' -After ([ordered]@{ fields = @($changes.Keys); by = "$($role.identity)"; reason = 'changed by somebody else in the meantime' })
@@ -23904,7 +25578,7 @@ function Handle-Request {
                 Write-PimManagerAuditEvent -Action 'admin.modify.failed' -Target $upn -Result 'failed' -After @{ error = "$($_.Exception.Message)" }
                 Write-JsonResponse -Response $resp -Status 500 -Body @{ error = "the admin row could not be updated: $($_.Exception.Message)" }
                 return 500
-            }
+            } finally { [void](Set-PimCommitJournalContext -Context $jWas) }
             Write-PimManagerAuditEvent -Action 'admin.modify' -Target $upn -Result 'ok' `
                 -Before ([ordered]@{ fields = $before }) -After ([ordered]@{ fields = $changes; by = "$($role.identity)" })
             if ($modNeed -and -not $modNeed.required) {
@@ -24043,10 +25717,11 @@ function Handle-Request {
             $__knownAd = @{}; if ($__known) { foreach ($__kk in @($__known.map.Keys)) { if ($__kk -like 'ad:*' -and $__known.map[$__kk]['upn']) { $__knownAd[$__known.map[$__kk]['upn']] = $__kk } } }   # the company's own directory
             # ADMIN-DELETE-FEEDBACK: the delete pins, read ONCE for the list ($null = not readable -> no row is marked pending).
             # LEAVER-NOT-OURS-1: what the offboarding run says is still open for a person who left ($null = could not be read, and the page says so).
-            $__open = @{}
+            $__open = @{}; $__notes = Get-PimManagerPassNotes   # ADMIN-FULL-ADDRESS-1: a line with only a name that switches nobody off
             try { $__lo = Get-PimManagerSetting -Name 'LeaverOpen'; if ($__lo -is [string]) { $__lo = $__lo | ConvertFrom-Json }; if ($__lo -and $__lo.people) { foreach ($__p in $__lo.people.PSObject.Properties) { $__open[$__p.Name] = "$($__p.Value.text)" } } } catch { $__open = $null }
             $__delPins = $null
             if (Get-Command Get-PimAdminDeletePins -ErrorAction SilentlyContinue) { try { $__delPins = Get-PimAdminDeletePins -ConnectionString "$(Get-PimManagerStoreCs)" } catch { $__delPins = $null } }
+            $__stopList = $null; $__stopRead = $false; $__stopHeld = @()   # EMERGENCY-DELETE-1: the emergency accounts and who waits on Guards, read once and only when there is an order
             # 71.24: read the department -> owners index ONCE for the whole list, not per admin.
             # $null means "could not be read" and is carried through as "not checked" rather than
             # silently becoming "this department has no owners".
@@ -24122,11 +25797,22 @@ function Handle-Request {
                 }
                 # 100.29 ADMIN-FILTERS: the privilege class + platform, decided HERE (one place) for the filter chips + badge.
                 $__priv = Get-PimManagerAdminPrivilegeClass -Row $r -Conventions $__namingConv -NameRegex $__nameRx
+                $__stop = ''
+                if ($status -ieq 'Deleted' -and $upn -and $null -ne $__delPins) {
+                    $__order = Find-PimAdminDeletePin -Pins $__delPins -Key $upn -Source $(if ($isCentral) { 'central' } else { 'local' })
+                    if ($__order -and -not $__stopRead) {
+                        $__stopRead = $true
+                        try { $__stopList = Get-PimBreakGlassAccountStatus -ConnectionString "$($script:PimSqlCs)" -NoCache } catch { $__stopList = $null }
+                        if ($__stopList -and "$($__stopList.listState)" -eq 'empty') { try { $__stopHeld = @(foreach ($__h in @(Get-PimUnnamedStoredHolds)) { $__h.items }) } catch { $__stopHeld = @() } }
+                    }
+                    $__stop = Get-PimManagerDeleteStopText -Order $__order -List $__stopList -Upn $upn -UserName $__un -Central:$isCentral -Waits:($__stopHeld -contains $upn)
+                }
                 $out.Add([pscustomobject]@{
                     userPrincipalName = $upn
                     accountSeen       = (Get-PimAdminSeenView -Index $__seen -Upn $upn)
                     needsAnswer       = @($(if ($null -eq $__known) { [pscustomobject]@{ kind = 'unread'; text = 'Who switched this account off, and if it is still the same one, could not be read.'; objectId = '' } }
-                            else { foreach ($__ke in "$upn".ToLowerInvariant(), $__knownAd["$upn".ToLowerInvariant()]) { if ($__ke -and $__known.map.ContainsKey($__ke)) { Get-PimAdminKnownNeeds -Key $__ke -Entry $__known.map[$__ke] | Where-Object { $_.kind -ne 'end-date' } | ForEach-Object { [pscustomobject]@{ kind = $_.kind; text = $_.text; objectId = "$($__known.map[$__ke]['otherId'])"; account = $__ke } } } } }))
+                            else { foreach ($__ke in "$upn".ToLowerInvariant(), $__knownAd["$upn".ToLowerInvariant()]) { if ($__ke -and $__known.map.ContainsKey($__ke)) { Get-PimAdminKnownNeeds -Key $__ke -Entry $__known.map[$__ke] | Where-Object { $_.kind -ne 'end-date' } | ForEach-Object { [pscustomobject]@{ kind = $_.kind; text = $_.text; objectId = "$($__known.map[$__ke]['otherId'])"; account = $__ke } } } } })
+                            if ($upn -notmatch '@' -and "$($__notes[$upn.ToLowerInvariant()])" -like 'This line has no full address*' -and ($status -notin '', 'Enabled' -or "$($r.Lifecycle)" -ieq 'Retire' -or ($offUtc -and $offUtc -le [datetime]::UtcNow))) { [pscustomobject]@{ kind = 'no-address'; text = $__notes[$upn.ToLowerInvariant()]; objectId = '' } })
                     stillOpen         = $(if ($null -eq $__open) { 'What is still open for people who left could not be read.' } elseif ($upn -and $__open.ContainsKey($upn.ToLowerInvariant())) { $__open[$upn.ToLowerInvariant()] } else { '' })
                     displayName       = "$($r.DisplayName)".Trim()
                     userName          = "$($r.UserName)".Trim()
@@ -24158,6 +25844,7 @@ function Handle-Request {
                     # the account still exists and the next engine run deletes it. The list keeps such a row in view and says so.
                     deletePending     = [bool]("$status" -ieq 'Deleted' -and $null -ne $__delPins -and (Get-Command Find-PimAdminDeletePin -ErrorAction SilentlyContinue) -and
                                                ($(try { $__p = Find-PimAdminDeletePin -Pins $__delPins -Key $upn; $null -ne $__p -and "$($__p.status)" -notmatch '^(?i)deleted$' } catch { $false })))
+                    deleteStopped     = $__stop
                     createTAP         = $tapWanted
                     # 🔴 §62 / 71.24 -- THE SPONSOR DEPARTMENT, ON THE OVERVIEW (operator 2026-09-16:
                     # "in the admin overview i need to see which sponsor dept an admin is linked to.
@@ -24209,7 +25896,8 @@ function Handle-Request {
                     # ADMIN-EXISTING-ACCOUNT (4): no account verbs (enable / disable / delete) for an existing office account.
                     accountVerbsLocked = [bool]$__isEx
                     accessLocked      = [bool]$upnMissing
-                    alreadyFlagged    = [bool]$offboard
+                    alreadyFlagged    = [bool]($offUtc -and $offUtc -le [datetime]::UtcNow)   # END-DATE-TRUE-1: an end date still to come is no mark
+                    startsUtc         = $(if ($__isEx -or ($status -and $status -ine 'Enabled')) { '' } else { Get-PimManagerAdminStartsUtc -Row $r })
                 })
             }
 
@@ -24242,6 +25930,7 @@ function Handle-Request {
                 hiddenByScope = $hidden
                 scoped      = [bool]($hidden -gt 0)
                 canRevokeSessions = [bool]$isAdmin
+                accessAfterEndDate = (Get-PimManagerAccessAfterEndDate)
                 # 71.21: the verb is "mark for manual removal" (retire), never "flag for deletion" --
                 # PIM never deletes an account. canFlagDelete stays as an alias so a page cached from
                 # an older version keeps working; both carry the same permission.
@@ -24287,6 +25976,7 @@ function Handle-Request {
             $__st = if ($__f.found) { 200 } elseif ("$($__f.error)".Trim()) { 400 } else { 404 }
             Write-JsonResponse -Response $resp -Status $__st -Body ([ordered]@{ found = [bool]$__f.found; upn = "$($__f.upn)"; displayName = "$($__f.displayName)"
                 source = "$($__f.source)"   # synced from AD | cloud | not known
+                emergencyHint = $(if ($__f.found) { Get-PimManagerImportEmergencyHint -Upn "$($__f.upn)" -ObjectId "$($__f.id)" -DisplayName "$($__f.displayName)" })
                 note = $(if ($__f.found) { 'PIM changes nothing on this account and the hybrid worker never touches it -- it gives the account delegations only.' } else { '' })
                 error = $(if ($__f.found) { '' } elseif ("$($__f.error)".Trim()) { "$($__f.error)" } else { Get-PimExistingAccountNotFoundText -Upn $__lu }) })
             return $__st
@@ -24390,6 +26080,7 @@ function Handle-Request {
             } catch { $liveNote = "The account's current PIM group memberships could not be read ($($_.Exception.Message -replace '\s+', ' ')) -- only the drift check's rows are offered." }
             $defined = @(@(Get-PimSqlRows -ConnectionString $script:PimSqlCs -Entity 'Account-Definitions-Admins') | Where-Object { "$($_.UserPrincipalName)".Trim() -ieq "$($row.UserPrincipalName)" -or "$($_.UserName)".Trim() -ieq "$($row.UserName)" }).Count -gt 0
             Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; adminRow = $row; memberships = @($mem); alreadyDefined = $defined
+                emergencyHint = (Get-PimManagerImportEmergencyHint -Upn "$($row.UserPrincipalName)" -ObjectId "$($user.id)" -DisplayName "$($user.displayName)" -Active @($impE.active))
                 driftCheckedUtc = "$(if ($drift) { $drift.refreshedUtc })"
                 note = ((@($(if ($defined) { 'This account is already defined in PIM -- only its memberships are offered.' }), $liveNote) | Where-Object { $_ }) -join ' ') })
             return 200
@@ -24404,8 +26095,9 @@ function Handle-Request {
             # access -- that is a deliberate decision to take THEN, with §35.3's scoping,
             # not a default to drift into now.
             if (-not (Test-PimManagerRoleAtLeast -Minimum 'Admin')) {
-                Write-JsonResponse -Response $resp -Status 403 -Body @{ error = 'Admin role required to search the directory' }
-                return 403
+                $one = Invoke-PimManagerExactPerson -Name "$($req.QueryString['q'])"
+                Write-JsonResponse -Response $resp -Status ([int]$one.status) -Body $one.body
+                return [int]$one.status
             }
 
             # $path is $req.Url.AbsolutePath and never carries the query string, so the
@@ -24864,6 +26556,16 @@ function Handle-Request {
                 try { Write-PimManagerAuditEvent -Action 'access.map.last-superadmin' -Target "entries:$(@($raw).Count)" -Result 'denied' -After @{ before = @($current | Where-Object { "$($_.role)" -eq 'SuperAdmin' }).Count } } catch { }
                 Write-JsonResponse -Response $resp -Status 400 -Body @{ error = 'At least one SuperAdmin is required -- saving this map would lock everyone out.'; gate = 'last-superadmin' }
                 return 400
+            }
+            if (-not $isChanges) {
+                # KEEP-NEWER-1: the whole table comes from a page that read it some time ago. Only what the person changed in it is taken.
+                $mapSaysRead = [bool]($body -and $body.PSObject.Properties['read'])
+                $mapPlan = Resolve-PimManagerAccessChanges -Now @($current) -Wanted @($raw) -Read $(if ($mapSaysRead) { @($body.read) } else { @() }) -NoRead:(-not $mapSaysRead)
+                if (@($mapPlan.conflicts).Count) {
+                    Write-PimManagerAuditEvent -Action 'access.map.save' -Target "changes:$(@($mapPlan.conflicts).Count)" -Result 'denied' -After ([ordered]@{ people = @($mapPlan.conflicts | ForEach-Object { $_.key }); reason = 'changed by somebody else after the page had read it; nothing was saved' })
+                    Write-JsonResponse -Response $resp -Status 409 -Body (Get-PimManagerFormRefusal -Items @($mapPlan.conflicts)); return 409
+                }
+                $raw = @($mapPlan.changes); $isChanges = $true
             }
             $wanted = [System.Collections.Generic.List[object]]::new(); $removeKeys = @{}; $unresolved = [System.Collections.Generic.List[object]]::new(); $pending = $false
             foreach ($e in @($raw)) {
@@ -25452,6 +27154,17 @@ function Handle-Request {
                 Write-JsonResponse -Response $resp -Status 422 -Body $tiAnswer
                 return 422
             }
+            # TYPED-OWNER-1: said before anything is prepared, in a dry run too
+            $tiOwn = @(foreach ($b in @($tiPlan.changes.Keys)) {
+                $c = @($tiPlan.changes[$b] | Where-Object { $_ })
+                Get-PimManagerOwnerChangeRefusal -CheckOnly -Base $b -Diff @{ adds = @($c | Where-Object { $_.op -eq 'add' } | ForEach-Object { $_.row }); modifies = @($c | Where-Object { $_.op -eq 'modify' } | ForEach-Object { @{ before = $_.before; after = $_.row } }) }
+            }) | Where-Object { $_ } | Select-Object -First 1
+            if ($tiOwn) {
+                Write-PimManagerAuditEvent -Action 'template.import' -Target 'template-file' -Result 'denied' -After ([ordered]@{ stage = 'owners'; reason = $tiOwn })
+                $tiAnswer['ok'] = $false; $tiAnswer['stage'] = 'owners'; $tiAnswer['staged'] = 0; $tiAnswer['gate'] = 'owner-unknown'; $tiAnswer['errors'] = @($tiOwn); $tiAnswer['error'] = $tiOwn
+                Write-JsonResponse -Response $resp -Status 409 -Body $tiAnswer
+                return 409
+            }
             $tiTotal = [int]$tiPlan.counts.create + [int]$tiPlan.counts.change
             if ($tiDry -or $tiTotal -eq 0) {
                 $tiAnswer['ok'] = $true; $tiAnswer['dryRun'] = $tiDry; $tiAnswer['staged'] = 0; $tiAnswer['errors'] = @()
@@ -25886,6 +27599,12 @@ function Handle-Request {
         if ($path -match '^/api/commit-history/[A-Za-z0-9_\-]+$' -and $method -eq 'GET') { return (Invoke-PimManagerGetRouteCommitHistory -path $path -req $req -resp $resp -method $method) }
         # §97.1: what REALLY happened to the commit the page sent with clientCommitId <id> -- asked after a timeout, so the
         # page reports saved / refused / not saved from the record, never "not saved" by assumption (Get-PimManagerCommitStatus).
+        # ONE-SAVE-1: every list of one commit in one request: all of them are saved, or none (a program commits list by list: PUT /api/csv/<base>)
+        if ($path -eq '/api/commit' -and $method -eq 'POST') {
+            $script:lastHeartbeat = Get-Date
+            if ($script:CurrentRequestApp) { Write-JsonResponse -Response $resp -Status 403 -Body @{ ok = $false; error = 'An application saves one list at a time. Nothing was saved.' }; return 403 }
+            return (Invoke-PimManagerCommitTogether -Response $resp -Body (Read-RequestJson -Request $req))
+        }
         if ($path -match '^/api/commit-status/[A-Za-z0-9_\-]{8,64}$' -and $method -eq 'GET') {
             Write-JsonResponse -Response $resp -Status 200 -Body (Get-PimManagerCommitStatus -Id ($path -replace '^/api/commit-status/', ''))
             return 200
@@ -26518,13 +28237,13 @@ function Handle-Request {
                     '/api/authoring/clone' {
                         $tpl = ConvertTo-OrderedRow $b.templateRow
                         $set = @{}; if ($b.setColumns) { foreach ($p in $b.setColumns.PSObject.Properties) { $set[$p.Name] = "$($p.Value)" } }
-                        $rows = Copy-PimDefinitionRows -TemplateRow $tpl -NewTags @(@($b.newTags) | ForEach-Object { "$_" }) `
-                            -TagColumn $(if ("$($b.tagColumn)".Trim()) { "$($b.tagColumn)" } else { 'GroupTag' }) -SetColumns $set
+                        $rows = @(Copy-PimDefinitionRows -TemplateRow $tpl -NewTags @(@($b.newTags) | ForEach-Object { "$_" }) `
+                            -TagColumn $(if ("$($b.tagColumn)".Trim()) { "$($b.tagColumn)" } else { 'GroupTag' }) -SetColumns $set)   # one copy is a list too
                         Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; rows = $rows; count = @($rows).Count }); return 200
                     }
                     '/api/authoring/clone-azure-role' {
                         $src = ConvertTo-OrderedRow $b.sourceRow
-                        $rows = Copy-PimAzureRbacToRole -SourceRow $src -NewRoles @(@($b.newRoles) | ForEach-Object { "$_" })
+                        $rows = @(Copy-PimAzureRbacToRole -SourceRow $src -NewRoles @(@($b.newRoles) | ForEach-Object { "$_" }))
                         Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; rows = $rows; count = @($rows).Count }); return 200
                     }
                     '/api/authoring/au' {
@@ -26546,7 +28265,7 @@ function Handle-Request {
                             $files = @(Get-ChildItem -LiteralPath $tplDir -Filter '*.admintemplate.json' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '\.custom\.' })
                             foreach ($f in $files) { try { $j = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json; if ("$($j.id)" -eq "$($b.templateId)") { $tpl = $j } } catch {} }
                         }
-                        $rows = New-PimAdminRowsFromImport -People @($people) -Template $tpl
+                        $rows = @(New-PimAdminRowsFromImport -People @($people) -Template $tpl)   # one person is a list too
                         Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; rows = $rows; count = @($rows).Count; parsed = @($people).Count }); return 200
                     }
                     '/api/authoring/move-admin' {
@@ -26928,6 +28647,7 @@ function Handle-Request {
                     })
                     return 200
                 } catch {
+                    if ($_.Exception.Data['PimCommitUnknown']) { Write-PimManagerSaveUnknown -Target 'PIM-Assignments-Workloads' -Why "$($_.Exception.Message)" }
                     $confSt = if (Test-PimSqlListChangedError -ErrorRecord $_) { 409 } else { 500 }
                     Write-JsonResponse -Response $resp -Status $confSt -Body @{ ok = $false; error = "$($_.Exception.Message)" }; return $confSt
                 }

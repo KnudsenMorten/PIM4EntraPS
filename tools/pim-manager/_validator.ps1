@@ -363,11 +363,17 @@ function Invoke-PimPreflightValidation {
     # loaded we CALL it, and the regex below survives only as the no-engine fallback.
     # 🪤 An explicitly-configured PimGroupTagRegex still wins over both -- that is the customer
     # deliberately narrowing the convention, and it must not be silently widened by this change.
+    # NAME-SAME-RULE-1: the pattern the wizards name groups by ('' = the naming of this process).
+    $groupPattern = if ($naming -and $naming.ContainsKey('PimGroupPattern')) { "$($naming.PimGroupPattern)".Trim() } else { '' }
     $groupTagTest = $null
     if (-not $groupTagRegex -and (Get-Command Test-PimGroupName -ErrorAction SilentlyContinue)) {
         $groupNameConv = $null; try { $groupNameConv = Get-PimNamingConvention } catch { $groupNameConv = $null }   # once, not per group
+        if ($groupNameConv -is [hashtable] -and $groupPattern) { $groupNameConv = $groupNameConv.Clone(); $groupNameConv.PimGroupPattern = $groupPattern }
         $groupTagTest = { param($t) try { [bool](Test-PimGroupName -Name "$t" -Convention $groupNameConv) } catch { $true } }
     }
+    # NAMING-CHECK-ONCE-1: a pattern that begins with two letters or digits of its own ('PIM-{Role}') always makes a name that is longer than the
+    # tag, so a tag of the wizards' own characters fits without making its name. Known once here; making a name for every group reads all naming settings.
+    $tagIsFine = [bool]($groupTagTest -and "$(if ($groupPattern) { $groupPattern } elseif ($groupNameConv -is [hashtable]) { $groupNameConv.PimGroupPattern })" -match '^[A-Za-z0-9]{2}')
     if (-not $groupTagRegex -and -not $groupTagTest) {
         $groupTagRegex = [regex]::new('^(PIM-)?.+-L[0-9]+-T[0-2]-(CP|WDP|MP|APP|USER)-(ID|RES|DAT)(-S_[A-Za-z0-9]+)?$', 'IgnoreCase')
     }
@@ -978,6 +984,13 @@ function Invoke-PimPreflightValidation {
     }
 
     # ------------------------------------------------------------------
+    # The way out for a group that must be role-assignable: the button first; deleting only for a group that is in Entra ID already.
+    $raRepair = {
+        param($g, $key, $name)
+        $first = "Press 'Make it role-assignable' below, then commit under Pending changes."
+        if (-not ($savedDefTags.ContainsKey("$($g.Csv)") -and $savedDefTags["$($g.Csv)"].ContainsKey("$key"))) { return "$first That is all: this group is not committed yet, so PIM Manager makes it right from the start." }
+        return "$first If the group is not in Entra ID yet, that is all. Entra ID cannot change this on a group that is already there: only then, after the commit, delete '$name' in Entra ID, and PIM Manager makes it again on its next run. Until then nobody has access through it."
+    }
     # PIM-RA-001: when an assignment binds a permission group to an Entra
     # ID role, the permission group must be IsRoleAssignable=TRUE.
     # ------------------------------------------------------------------
@@ -1000,7 +1013,7 @@ function Invoke-PimPreflightValidation {
                     -Subject $tag -Target $(if ("$($g.GroupName)".Trim()) { "$($g.GroupName)" } else { $tag }) `
                     -FixCsv "$($g.Csv)" -FixRow $g.Row -FixColumn 'IsRoleAssignable' -FixValue 'TRUE' `
                     -Message "The group '$(if ("$($g.GroupName)".Trim()) { "$($g.GroupName)" } else { $tag })' is bound to an Entra ID role but is not role-assignable. Entra refuses role assignment to non-role-assignable groups." `
-                    -Suggestion "Set IsRoleAssignable=TRUE in $($g.Csv) row $($g.Row + 1). Entra CANNOT add this flag to an existing group: delete the group '$($g.GroupName)' in Entra ID and the engine recreates it correctly on the next run (group creation is existence-based)."))
+                    -Suggestion (& $raRepair $g $k $(if ("$($g.GroupName)".Trim()) { "$($g.GroupName)" } else { $tag }))))
             }
         }
     }
@@ -1130,7 +1143,7 @@ function Invoke-PimPreflightValidation {
                 [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-RA-003' -Csv 'PIM-Assignments-Groups' -Row $i -Column 'TargetGroupTag' `
                     -Subject $mn -Target $cn -FixCsv "$($m.Csv)" -FixRow $m.Row -FixColumn 'IsRoleAssignable' -FixValue 'TRUE' `
                     -Message "The group '$mn' is nested into the Tier-0 role-assignable group '$cn', but is not role-assignable itself. A Groups Administrator or the owners of '$mn' can change its members, and so reach '$cn' -- the protection role-assignable gives '$cn' does not cover its members." `
-                    -Suggestion "Make '$mn' role-assignable (IsRoleAssignable=TRUE on its definition in $($m.Csv)). Entra cannot add the flag to an existing group: delete '$mn' in Entra ID and the engine recreates it role-assignable on its next run. Or remove this nesting."))
+                    -Suggestion "$(& $raRepair $m $mk $mn) Or take '$mn' out of '$cn'."))
             }
         }
 
@@ -1236,13 +1249,16 @@ function Invoke-PimPreflightValidation {
             # 'ROLE-CloudEngineer'), and the name predicate requires the prefix -- so testing the bare tag
             # flagged every correctly named direct group. Judge the tag as the name it produces; a tag
             # that already carries the prefix (tiered names) still passes as itself.
-            $gnPrefix = if ($naming -and "$($naming.PimGroupNamePrefix)".Trim()) { "$($naming.PimGroupNamePrefix)".Trim().TrimEnd('-') } else { 'PIM' }
-            $asName   = if ($tag -match "^(?i)$([regex]::Escape($gnPrefix))-") { $tag } else { "$gnPrefix-$tag" }
-            $tagOk = if ($groupTagTest) { [bool](& $groupTagTest $tag) -or [bool](& $groupTagTest $asName) } else { $groupTagRegex.IsMatch($tag) -or $groupTagRegex.IsMatch($asName) }
+            # NAME-SAME-RULE-1: the name is made by the wizards' own rule (Resolve-PimGroupNameFromTag) from this tenant's pattern. A tag of
+            # the characters the wizards use makes a good name -- unless it already starts as a finished name ('PIM-...').
+            if ($tagIsFine -and $tag -match '^[A-Za-z0-9][A-Za-z0-9.\-]*$' -and $tag -notmatch '^PIM-') { continue }   # NAMING-CHECK-ONCE-1: the same answer as the two lines below
+            $asName = if ($tag -match '^(?i)PIM-') { $tag } elseif (Get-Command Resolve-PimGroupNameFromTag -ErrorAction SilentlyContinue) { try { Resolve-PimGroupNameFromTag -Tag $tag -Pattern $groupPattern } catch { "PIM-$tag" } } else { "PIM-$tag" }
+            $tagOk = if ($groupTagTest) { [bool](& $groupTagTest $tag) -or ($asName -and [bool](& $groupTagTest $asName)) -or ($asName -and $asName -ne $tag -and $tag -match '^[A-Za-z0-9][A-Za-z0-9.\-]*$') } else { $groupTagRegex.IsMatch($tag) -or $groupTagRegex.IsMatch("$asName") }
             if (-not $tagOk) {
                 [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-NAME-001' -Csv $db -Row $i -Column 'GroupTag' `
-                    -Message "GroupTag '$tag' doesn't match the naming convention." `
-                    -Suggestion "Expected either the simple shape PIM-<Role>[-<Department>] (e.g. PIM-Helpdesk-IT) or the tiered shape <Name>-L<0-9>-T<0-2>-<CP|WDP|MP|APP|USER>-<ID|RES|DAT>[-S_AD] (override both via PIM_NAMING.PimGroupTagRegex)."))
+                    -Message "The group tag '$tag' doesn't fit your naming$(if ($groupTagRegex) { ' (your own rule)' })." `
+                    -Suggestion $(if ($groupTagRegex) { "Your own rule for group tags is in Settings > Naming, 'Group tag check'. Change the tag so that it fits, or change the rule there." }
+                                  else { "Use letters, digits, dots and dashes, without spaces and without the first part of the group name, for example ROLE-Helpdesk. Your naming is in Settings > Naming." })))
             }
         }
     }
@@ -1677,7 +1693,14 @@ function Invoke-PimPreflightValidation {
         for ($i = 0; $i -lt $rows.Count; $i++) {
             $r = $rows[$i]
             if (Test-PimRowIsBlank -Row $r) { continue }
-            if ("$(Get-PimRowValue -Row $r -Column 'UserPrincipalName')".Trim()) { continue }
+            $xa = "$(Get-PimRowValue -Row $r -Column 'UserPrincipalName')".Trim()
+            # PIM-UPN-002 (ONE-LINE-PER-ACCOUNT-1): only the signs Microsoft Entra ID takes in a sign-in name (Test-PimAdminAddressSigns). A line for AD alone is not checked.
+            if ($xa -and -not (Test-PimAdminAddressSigns -Name $xa) -and ((Get-PimRowValue -Row $r -Column 'TargetPlatform').Trim() -ine 'AD' -or (Test-PimValidatorRowIsExistingAccount -Row $r))) {
+                [void]$violations.Add((New-PimViolation -Severity 'error' -Code 'PIM-UPN-002' -Csv 'Account-Definitions-Admins' -Row $i -Column 'UserPrincipalName' -Subject $xa `
+                    -Message "the address '$xa' is an object id, or it has a space, a sign or a letter that Microsoft doesn't take in a sign-in name." `
+                    -Suggestion "Type the address again. Before the @: a to z, 0 to 9 and ' . - _ ! # ^ ~. After the @: letters, digits, dots and hyphens."))
+            }
+            if ($xa) { continue }
             $un = "$(Get-PimRowValue -Row $r -Column 'UserName')".Trim()
             [void]$violations.Add((New-PimViolation -Severity 'error' -Code 'PIM-UPN-001' -Csv 'Account-Definitions-Admins' -Row $i -Column 'UserPrincipalName' `
                 -Message "admin '$un' has no UserPrincipalName -- an admin without a UPN is not a valid admin: it cannot sign in, get a TAP or be managed." `
@@ -1731,7 +1754,8 @@ function Invoke-PimPreflightValidation {
     if ($loaded.ContainsKey('Account-Definitions-Admins') -and (Get-Command Get-PimAdminMailRecipientPlan -ErrorAction SilentlyContinue)) {
         $deptIdx = @{}
         if ($loaded.ContainsKey('PIM-Definitions-Departments')) {
-            foreach ($dr in @($loaded['PIM-Definitions-Departments'].rows)) {
+            $drs = @($loaded['PIM-Definitions-Departments'].rows); if (Get-Command Sort-PimDepartmentLines -ErrorAction SilentlyContinue) { $drs = @(Sort-PimDepartmentLines -Rows $drs) }
+            foreach ($dr in $drs) {
                 $dn = ''; foreach ($k in @('Department', 'DepartmentName', 'Name')) { $v = (Get-PimRowValue -Row $dr -Column $k).Trim(); if ($v) { $dn = $v; break } }
                 if (-not $dn) { continue }
                 $dow = ''; foreach ($k in @('Owners', 'DeptOwner', 'DepartmentOwner', 'ManagerEmail')) { $v = (Get-PimRowValue -Row $dr -Column $k).Trim(); if ($v) { $dow = $v; break } }
@@ -1749,7 +1773,7 @@ function Invoke-PimPreflightValidation {
             if ("$($plan.source)" -eq 'none') {
                 [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-MAIL-001' -Csv 'Account-Definitions-Admins' -Row $i -Column 'Department' `
                     -Message "'$who' has no mail recipient: $($plan.reason). A Temporary Access Pass is enforced for every Entra admin and the engine REFUSES to issue one it cannot deliver, so this admin would never be able to sign in." `
-                    -Suggestion "Set the admin's Department to its sponsor department and give that department Owners (Definitions > Departments). A per-admin override is ForwardMailsToContact=TRUE + MailForwardAddress."))
+                    -Suggestion "Set the admin's Department to its sponsor department and give that department Owners (Reviews & controls > Departments & owners). A per-admin override is ForwardMailsToContact=TRUE + MailForwardAddress."))
             } elseif ("$($plan.source)" -eq 'manager-legacy') {
                 [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-MAIL-001' -Csv 'Account-Definitions-Admins' -Row $i -Column 'Department' `
                     -Message "'$who' still receives its mail through ManagerEmail. The rule is the SPONSOR DEPARTMENT's owners -- a person on the row is not updated when the organisation changes." `
@@ -2047,7 +2071,7 @@ function Invoke-PimPreflightValidation {
                     $apr = $rawTpls[$ext].rules.Approval
                 }
                 if ($pj.rules -and $pj.rules.Approval) { $apr = $pj.rules.Approval }
-                $policyTpls[$tid] = @{ ApprovalMode = $(if ($apr -and $apr.mode) { [string]$apr.mode } else { 'None' }) }
+                $policyTpls[$tid] = @{ ApprovalMode = $(if ($apr -and $apr.mode) { [string]$apr.mode } else { 'None' }); Escalation = $(if ($apr) { "$($apr.escalationApprovers)".Trim() } else { '' }) }
             }
         }
     } catch { $policyTpls = @{} }
@@ -2089,6 +2113,64 @@ function Invoke-PimPreflightValidation {
         }
     } catch { }
 
+    # PIM-OWN-001 (warning): an owner that is no sign-in name -- typed text, or two addresses run together. New ones are refused when
+    # they are saved; an older line stays as it is and is named here, because nobody can be sure who approves.
+    # PIM-OWN-003 (warning): the engine saw that the address of an owner belongs to another account now. PIM-OWN-002 (info, one line): owners that
+    # were stored before PIM Manager tied an owner to an account, and that nobody confirmed yet. They work as before.
+    # PIM-OWN-004 (warning): the engine asked, and no account has the address of an owner any more (or never had).
+    $ownRec = $null; $ownOther = $null; $ownGone = $null; $ownOpen = [ordered]@{}
+    if (Get-Command Read-PimOwnerRecord -ErrorAction SilentlyContinue) { $ownRec = Read-PimOwnerRecord -Fresh; $ownOther = Read-PimOwnerRecord -Name 'OwnerOtherAccount' -Fresh; $ownGone = Read-PimOwnerRecord -Name 'OwnerAccountGone' -Fresh }
+    foreach ($defBase in @($loaded.Keys | Where-Object { $_ -like 'PIM-Definitions-*' -or $_ -in 'PIM-Assignments-Roles-Groups', 'PIM-Assignments-Roles-AUs', 'PIM-Assignments-Azure-Resources' } | Sort-Object)) {
+        $ownCols = if ($defBase -like 'PIM-Assignments-*') { 'ApproverUpns', 'Approvers' } elseif ($defBase -like '*-Departments') { 'Owners', 'DeptOwner', 'DepartmentOwner', 'ManagerEmail', 'SponsorUpn' } else { 'Owners', 'SponsorUpn' }
+        $rows = $loaded[$defBase].rows
+        for ($i = 0; $i -lt $rows.Count; $i++) {
+            if (Test-PimRowIsBlank -Row $rows[$i]) { continue }
+            $who = ''; foreach ($c in 'GroupName', 'Department', 'DepartmentName', 'RoleDefinitionName', 'GroupTag') { $who = "$(Get-PimRowValue -Row $rows[$i] -Column $c)".Trim(); if ($who) { break } }
+            foreach ($ownCol in $ownCols) {
+                if (-not "$(Get-PimRowValue -Row $rows[$i] -Column $ownCol)".Trim()) { continue }   # nobody is named here
+                $names = @("$(Get-PimRowValue -Row $rows[$i] -Column $ownCol)" -split '[|;,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' })
+                $bad = @($names | Where-Object { $_ -notmatch '^[^@\s]+@[^@\s]+\.[^@\s.]+$' })
+                if ($bad.Count) {
+                    [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-OWN-001' -Csv $defBase -Row $i -Column $ownCol `
+                        -Message "'$who' has an owner that is not a person's sign-in name: '$($bad -join "', '")'. It counts for nobody: nobody is asked to approve and nobody gets the mail because of it." `
+                        -Suggestion "Remove it and pick the right person from the list."))
+                }
+                $good = @($names | Where-Object { $bad -notcontains $_ })
+                $moved = @(if ($ownOther -and $ownOther.ok) { $good | Where-Object { $ownOther.map.ContainsKey($_.ToLowerInvariant()) } })
+                if ($moved.Count) {
+                    [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-OWN-003' -Csv $defBase -Row $i -Column $ownCol `
+                        -Message "'$who' has an owner whose sign-in name belongs to another account now: '$($moved -join "', '")'. That account gets nothing. The approvers Microsoft has now stay as they are." `
+                        -Suggestion "Choose the right person, or confirm the owner under Reviews & controls > Departments & owners."))
+                }
+                $noAcc = @(if ($ownGone -and $ownGone.ok) { $good | Where-Object { $moved -notcontains $_ -and $ownGone.map.ContainsKey($_.ToLowerInvariant()) } })
+                if ($noAcc.Count) {
+                    [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-OWN-004' -Csv $defBase -Row $i -Column $ownCol `
+                        -Message "'$who' has an owner that no account in the directory has any more: '$($noAcc -join "', '")'. Nobody can approve or own anything with that name." `
+                        -Suggestion "Remove it and pick the right person from the list."))
+                }
+                if ($ownRec -and $ownRec.ok) { foreach ($g in $good) { if ($moved -notcontains $g -and $noAcc -notcontains $g -and -not $ownRec.map.ContainsKey($g.ToLowerInvariant())) { $ownOpen[$g.ToLowerInvariant()] = $true } } }
+            }
+        }
+    }
+    if ($ownOpen.Count) {
+        [void]$violations.Add((New-PimViolation -Severity 'info' -Code 'PIM-OWN-002' -Csv '<global>' `
+            -Message "$($ownOpen.Count) owner$(if ($ownOpen.Count -ne 1) { 's are' } else { ' is' }) not confirmed yet: $(@($ownOpen.Keys | Select-Object -First 5) -join ', ')$(if ($ownOpen.Count -gt 5) { ', ...' }). They keep working. After you confirm an owner, nobody else can take that place with the same sign-in name." `
+            -Suggestion "Confirm them under Reviews & controls > Departments & owners."))
+    }
+
+    # APPROVER-NEEDED-1: who approves is found as the engine finds it (Get-PimGroupOwnerEntries, ConvertTo-PimDepartmentOwnerIndex): the
+    # Owners of the group, else its SponsorUpn, else the owners of its department. A department's own line goes before the line of a group of it,
+    # and a line without an owner never hides one that names an owner (DEPT-ONE-LINE-1).
+    $deptApprovers = @{}; $deptOwnLine = @{}
+    foreach ($r in @(if ($loaded.ContainsKey('PIM-Definitions-Departments')) { $loaded['PIM-Definitions-Departments'].rows })) {
+        if (Test-PimRowIsBlank -Row $r) { continue }
+        $dn = ''; foreach ($c in 'Department', 'DepartmentName', 'Name') { $dn = (Get-PimRowValue -Row $r -Column $c).Trim().ToLowerInvariant(); if ($dn) { break } }
+        if (-not $dn) { continue }
+        $do = ''; foreach ($c in 'Owners', 'DeptOwner', 'DepartmentOwner', 'ManagerEmail') { $do = (Get-PimRowValue -Row $r -Column $c).Trim(); if ($do) { break } }
+        $isGroupLine = [bool](Get-PimRowValue -Row $r -Column 'GroupTag').Trim()
+        if ("$($deptApprovers[$dn])" -and (-not $do -or ($isGroupLine -and $deptOwnLine[$dn]))) { continue }
+        $deptApprovers[$dn] = $do; $deptOwnLine[$dn] = -not $isGroupLine
+    }
     if ($policyTpls.Count -gt 0) {
         foreach ($defBase in @('PIM-Definitions-Roles','PIM-Definitions-Tasks','PIM-Definitions-Services','PIM-Definitions-Processes','PIM-Definitions-Resources','PIM-Definitions-Departments','PIM-Definitions-Organization','PIM-Definitions-Projects','PIM-Definitions-CrossOrg')) {
             if (-not $loaded.ContainsKey($defBase)) { continue }
@@ -2117,14 +2199,17 @@ function Invoke-PimPreflightValidation {
                 # (Invoke-PimGroupsPolicyApply). Splitting on [;,] only read 'a|b' as ONE owner, so a Serial
                 # approval with two owners was flagged as having one.
                 $owners = @($ownersRaw -split '[|;,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+                $dept = (Get-PimRowValue -Row $r -Column 'Department').Trim()
+                # Only people count here: a typed word as the owner of a department approves nothing.
+                if ($owners.Count -eq 0 -and $dept) { $owners = @("$($deptApprovers[$dept.ToLowerInvariant()])" -split '[|;,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[^@\s]+@[^@\s]+\.[^@\s.]+$' -or $_ -match '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' }) }
                 if ($owners.Count -eq 0) {
                     [void]$violations.Add((New-PimViolation -Severity 'error' -Code 'PIM-APR-001' -Csv $defBase -Row $i -Column 'Owners' `
-                        -Message "'$gName' links policy template '$effTpl' ($mode approval) but the row has NO owners -- there is nobody to approve, so the engine will not apply the approval rule." `
-                        -Suggestion "Add approver UPNs to the Owners column (semicolon-separated). Serial approval escalates down the list in order."))
-                } elseif ($mode -eq 'Serial' -and $owners.Count -lt 2) {
+                        -Message "'$gName' links policy template '$effTpl' ($mode approval) but it has NO owners$(if ($dept) { ", and its department '$dept' has no owner who can approve either" }) -- there is nobody to approve, so the engine will not apply the approval rule." `
+                        -Suggestion "Choose an owner for the group$(if ($dept) { ", or an owner for the department '$dept' under Reviews & controls > Departments & owners" }), best two people. All owners are asked at the same time, and one yes is enough."))
+                } elseif ($mode -eq 'Serial' -and $owners.Count -lt 2 -and -not $policyTpls[$effTpl].Escalation) {   # an escalation approver in the template is the second person
                     [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-APR-001' -Csv $defBase -Row $i -Column 'Owners' `
-                        -Message "'$gName' uses SERIAL approval with only one owner -- an unanswered request has nowhere to escalate." `
-                        -Suggestion "Add a second owner, or switch the template's approval mode to Parallel."))
+                        -Message "Only one person can approve requests for '$gName': $($owners[0]). Requests do reach this person. When this person is away, nobody else is asked." `
+                        -Suggestion "Add a second owner to $(if ("$ownersRaw".Trim()) { 'the group' } else { "the department '$dept', whose owners approve here" }). All owners are asked at the same time, and one yes is enough."))
                 }
             }
         }
@@ -2417,6 +2502,7 @@ function Invoke-PimPreflightValidation {
     # ------------------------------------------------------------------
     # PIM-AUTH-001 / PIM-AUTH-002: each admin must have the required strong
     # auth methods (§23 "Auth-method validator", ROADMAP #13).
+    # AUTH-NOT-KNOWN-1: a method list that was not read is "not known yet" with the real reason ('auth-methods-state'), never "none".
     # The live methods come from an optional 'auth-methods' tenant cache
     # (upn-lower -> @(method-types)); when that cache is absent the check
     # degrades to a single info (no live data) instead of breaking. The
@@ -2436,22 +2522,35 @@ function Invoke-PimPreflightValidation {
             }
         } catch { $authCache = $null }
     }
+    $authState = $null; $authStoreWhy = ''
+    if (-not $authCache -and (Get-Command Get-PimTenantCacheReadError -ErrorAction SilentlyContinue)) { $authStoreWhy = "$(Get-PimTenantCacheReadError -Kind 'auth-methods')" }
+    if (Get-Command Get-PimTenantCacheEntry -ErrorAction SilentlyContinue) { try { $authState = Get-PimTenantCacheEntry -Kind 'auth-methods-state' } catch { $authState = $null } }
+    $methodWord = { param($m) switch ("$m") { 'microsoftAuthenticator' { 'Microsoft Authenticator' } 'passkey' { 'passkey' } 'fido2' { 'security key (FIDO2)' } 'windowsHelloForBusiness' { 'Windows Hello for Business' } 'certificate' { 'certificate' } default { "$m" } } }
     if ($adminIndex.Count -gt 0) {
         $required = if (Get-Command Get-PimFeatureSetting -ErrorAction SilentlyContinue) { @(Get-PimFeatureSetting -Name 'RequiredAuthMethods') } elseif ($global:PIM_RequiredAuthMethods) { @($global:PIM_RequiredAuthMethods) } else { @('microsoftAuthenticator','passkey','fido2','windowsHelloForBusiness','certificate') }
         $weakOnly = @('sms','voice','phone','email')
         $reqLc = @($required | ForEach-Object { "$_".ToLowerInvariant() })
         $weakLc = @($weakOnly | ForEach-Object { "$_".ToLowerInvariant() })
         if (-not $authCache) {
+            $authNext = 'PIM Manager reads them by itself. Nothing to do.'
+            $authWhy = if ($authStoreWhy) { $authNext = 'Try again later. If it stays, look at Jobs > Engine logs & errors.'; 'the stored list could not be read from the database.' }
+                       elseif ("$($authState.state)" -eq 'refused') { $authNext = 'Open Get started > Engine permissions: it shows whether the permission UserAuthenticationMethod.ReadWrite.All is missing, and how to give it. A permission that was just given can take about an hour to work.'; 'Microsoft refused to show them to the PIM Manager engine.' }
+                       elseif ("$($authState.state)" -eq 'failed') { $authNext = 'PIM Manager tries again by itself. If it stays, look at Jobs > Engine logs & errors.'; "the last read did not succeed ($($authState.reason))." }
+                       else { 'PIM Manager has not read them so far.' }
             [void]$violations.Add((New-PimViolation -Severity 'info' -Code 'PIM-AUTH-001' -Csv 'Account-Definitions-Admins' `
-                -Message "Admin auth-method validation skipped: no 'auth-methods' tenant cache is present (needs UserAuthenticationMethod.Read.All on the engine SPN + a refresh)." `
-                -Suggestion "Run a tenant-list refresh that includes auth methods to enable PIM-AUTH-001/002 per-admin checks."))
+                -Message "The sign-in methods of the administrators are not known yet: $authWhy" `
+                -Suggestion $authNext))
         } else {
             # Build a upn-lower -> @(method-type-lower) map from the cache (tolerant of shapes).
             $methodsByUpn = @{}
             foreach ($prop in $authCache.PSObject.Properties) {
+                if ($null -eq $prop.Value) { continue }   # no answer is not "none"
                 $key = "$($prop.Name)".ToLowerInvariant()
                 $methodsByUpn[$key] = @(@($prop.Value) | ForEach-Object { "$_".ToLowerInvariant() })
             }
+            $reqWords = (@($required | ForEach-Object { & $methodWord $_ }) -join ', ')
+            $authReadAt = if ($authState -and "$($authState.state)" -eq 'read') { Get-PimUtcStamp $authState.atUtc } else { $null }
+            $authAt = if ($null -ne $authReadAt) { ' when PIM Manager last looked (' + $authReadAt.ToString('yyyy-MM-dd HH:mm') + ' UTC)' } else { ' when PIM Manager last looked' }
             $notRead = [System.Collections.Generic.List[string]]::new()
             foreach ($k in $adminIndex.Keys) {
                 $a = $adminIndex[$k]
@@ -2463,18 +2562,18 @@ function Invoke-PimPreflightValidation {
                 if (-not $hasStrong) {
                     if ($methods.Count -gt 0 -and (@($methods | Where-Object { $weakLc -contains $_ }).Count -eq $methods.Count)) {
                         [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-AUTH-002' -Csv 'Account-Definitions-Admins' -Row $a.Row -Column 'UserPrincipalName' `
-                            -Message "Admin '$($a.Upn)' has only weak auth methods ($($methods -join ', ')) and no phishing-resistant method. Privileged accounts must use a strong method." `
-                            -Suggestion "Register an authenticator / passkey / FIDO2 / WHfB for this admin (the required set is `$global:PIM_RequiredAuthMethods)."))
+                            -Message "Admin '$($a.Upn)' has only weak auth methods ($($methods -join ', ')) and no strong one. An administrator needs a strong method." `
+                            -Suggestion "This person registers one of these: $reqWords. Which methods count is in Settings, 'Sign-in methods an admin account must have'."))
                     } else {
                         [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-AUTH-001' -Csv 'Account-Definitions-Admins' -Row $a.Row -Column 'UserPrincipalName' `
-                            -Message "Admin '$($a.Upn)' has none of the required auth methods ($($required -join ', ')). Live methods: $(if ($methods.Count) { $methods -join ', ' } else { '(none registered)' })." `
-                            -Suggestion "Register one of the required methods before granting privileged access."))
+                            -Message "Admin '$($a.Upn)' has none of the sign-in methods you ask for. $(if ($methods.Count) { "Registered: $($methods -join ', ')." } else { 'Nothing but perhaps a password was registered' + $authAt + '.' })" `
+                            -Suggestion "This person registers one of these: $reqWords. PIM Manager looks again by itself."))
                     }
                 }
             }
             if ($notRead.Count) {
                 [void]$violations.Add((New-PimViolation -Severity 'info' -Code 'PIM-AUTH-001' -Csv 'Account-Definitions-Admins' `
-                    -Message "The sign-in methods of $($notRead.Count) admin(s) were not checked: they are not in the last list read from Entra ($(@($notRead | Select-Object -First 5) -join ', ')$(if ($notRead.Count -gt 5) { ', ...' }))." `
+                    -Message "The sign-in methods of $($notRead.Count) admin(s) are not known yet and were not checked: they are not in the last list read from Entra ($(@($notRead | Select-Object -First 5) -join ', ')$(if ($notRead.Count -gt 5) { ', ...' }))." `
                     -Suggestion "An account that was just added, or is not created yet, is checked after the next refresh of the tenant lists."))
             }
         }
@@ -2572,6 +2671,9 @@ function Invoke-PimPreflightValidation {
     # Activity comes from an optional 'pim-activity' tenant cache
     # (groupTag-lower -> lastActivatedUtc ISO string). When absent, skip.
     # Threshold = $global:PIM_StaleGroupDays (default 90).
+    # STALE-YOUNG-1: somebody who follows this advice takes people's access away. So a group is judged only when it is committed, and
+    # PIM Manager has watched the same group for the whole threshold ('pim-activity-watch'), up to now. Anything else = "too early to say",
+    # without advice. A group that gives access all the time (an Active row) is used without an activation, so it is never judged here.
     # ------------------------------------------------------------------
     $activityCache = $null
     if (Get-Command Get-PimTenantCacheEntry -ErrorAction SilentlyContinue) {
@@ -2582,19 +2684,45 @@ function Invoke-PimPreflightValidation {
         $staleDays = if (Get-Command Get-PimFeatureSetting -ErrorAction SilentlyContinue) { [int](Get-PimFeatureSetting -Name 'StaleGroupDays') } elseif ($global:PIM_StaleGroupDays) { [int]$global:PIM_StaleGroupDays } else { 90 }
         $nowUtc = (Get-Date).ToUniversalTime()
         $actByTag = @{}
-        foreach ($prop in $activityCache.PSObject.Properties) { $actByTag["$($prop.Name)".ToLowerInvariant()] = "$($prop.Value)" }
+        foreach ($prop in $activityCache.PSObject.Properties) { $actByTag["$($prop.Name)".ToLowerInvariant()] = $prop.Value }
+        $watchByTag = @{}; $watchDoc = $null
+        try { $watchDoc = Get-PimTenantCacheEntry -Kind 'pim-activity-watch' } catch { $watchDoc = $null }
+        if ($watchDoc) { foreach ($w in @($watchDoc.groups)) { if ($w -and "$($w.tag)") { $watchByTag["$($w.tag)".ToLowerInvariant()] = $w } } }
+        $freshDays = if (Get-Command Get-PimActivityWatchRules -ErrorAction SilentlyContinue) { (Get-PimActivityWatchRules).freshDays } else { 3 }
+        $alwaysOn = @{}
+        foreach ($pair in @(@('PIM-Assignments-Admins', 'GroupTag'), @('PIM-Assignments-Groups', 'SourceGroupTag'))) {
+            if (-not $loaded.ContainsKey($pair[0])) { continue }
+            foreach ($r in @($loaded[$pair[0]].rows)) {
+                if (Test-PimRowIsBlank -Row $r) { continue }
+                if ((Get-PimRowValue -Row $r -Column 'Action') -match '^(?i)remove') { continue }
+                if ((Get-PimRowValue -Row $r -Column 'AssignmentType') -match '^(?i)\s*active') { $alwaysOn["$(Get-PimRowValue -Row $r -Column $pair[1])".Trim().ToLowerInvariant()] = $true }
+            }
+        }
+        $tooEarly = [System.Collections.Generic.List[string]]::new()
         foreach ($key in $groupTagIndex.Keys) {
             $g = $groupTagIndex[$key]
+            if (-not ($savedDefTags.ContainsKey($g.Csv) -and $savedDefTags[$g.Csv].ContainsKey($key))) { continue }   # not committed yet
+            if ($alwaysOn.ContainsKey($key) -or -not "$($g.GroupName)".Trim()) { continue }   # a row without a group name makes no group
+            $w = $watchByTag[$key]; $since = $null; $readAt = $null
+            if ($w) { $since = Get-PimUtcStamp $w.sinceUtc; $readAt = Get-PimUtcStamp $w.readUtc }
+            if ($null -eq $since -or $null -eq $readAt -or ($nowUtc - $since).TotalDays -lt $staleDays -or ($nowUtc - $readAt).TotalDays -gt $freshDays) { [void]$tooEarly.Add("$($g.Tag)"); continue }
             $last = if ($actByTag.ContainsKey($key)) { $actByTag[$key] } else { $null }
+            $lastSeen = Get-PimUtcStamp $w.lastUtc; $lastRead = Get-PimUtcStamp $last
+            if ($null -ne $lastSeen -and ($null -eq $lastRead -or $lastSeen -gt $lastRead)) { $last = $lastSeen }
             $ageDays = $null
             # IMP-02: locale-safe; the helper never throws, so the catch is no longer load-bearing.
             if ($last) { $lastDt = Get-PimUtcStamp $last; if ($null -ne $lastDt) { $ageDays = ($nowUtc - $lastDt).TotalDays } }
             if (($null -eq $last) -or ($null -ne $ageDays -and $ageDays -gt $staleDays)) {
-                $detail = if ($null -eq $last) { "never activated" } else { "last activated $([int]$ageDays) days ago" }
+                $detail = if ($null -eq $last) { "Nobody has activated the group '$($g.Tag)' in the $([int][Math]::Floor(($nowUtc - $since).TotalDays)) days PIM Manager has watched it" } else { "The group '$($g.Tag)' was last activated $([int]$ageDays) days ago" }
                 [void]$violations.Add((New-PimViolation -Severity 'info' -Code 'PIM-STALE-003' -Csv $g.Csv -Row $g.Row -Column 'GroupTag' `
-                    -Message "PIM group '$($g.Tag)' has $detail (stale threshold $staleDays days) -- it may be an unused grant that should be removed from Entra and the data." `
-                    -Suggestion "Confirm the grant is still needed; if not, retire the group (Lifecycle=Retire) and delete its assignment rows. Adjust `$global:PIM_StaleGroupDays to change the threshold."))
+                    -Message "$detail (your limit is $staleDays days). Perhaps nobody needs it any more." `
+                    -Suggestion "Ask the owner of the group first. Only when nobody needs it: retire the group. The limit is in Settings, 'Report a group as unused when nobody activated it for'."))
             }
+        }
+        if ($tooEarly.Count) {
+            [void]$violations.Add((New-PimViolation -Severity 'info' -Code 'PIM-STALE-003' -Csv 'PIM-Definitions-Roles' -Column 'GroupTag' `
+                -Message "Too early to say whether $($tooEarly.Count) group(s) are used: PIM Manager has not watched them for $staleDays days in a row up to now ($(@($tooEarly | Sort-Object | Select-Object -First 5) -join ', ')$(if ($tooEarly.Count -gt 5) { ', ...' }))." `
+                -Suggestion "Nothing to do. PIM Manager judges a group only after it has watched it that long."))
         }
     }
 

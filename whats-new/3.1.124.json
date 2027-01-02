@@ -1,0 +1,46 @@
+{
+  "version": "3.1.124",
+  "date": "2026-12-31",
+  "type": "feature",
+  "summary": "PIM Manager asks for your emergency accounts and is careful with Global Administrators until one is named, and a new hybrid worker server costs less.",
+  "new": [
+    {
+      "title": "Name your emergency accounts",
+      "text": "On the page Emergency access a SuperAdmin adds the sign-in name, writes a reason and saves. If your company uses a second person for approvals, another SuperAdmin approves it first. From then on the account is protected."
+    },
+    {
+      "title": "Until an emergency account is named",
+      "text": "Global Administrator is taken from somebody who has it permanently only after a SuperAdmin says that this is an ordinary administrator. Another administrator is told so, and nothing is changed."
+    },
+    {
+      "title": "Your own programs: Revoke and Make eligible",
+      "text": "While no emergency account is named, PIM Manager refuses these from a program when the account has Global Administrator permanently. Nothing is changed. Name your emergency accounts first, or let a SuperAdmin do it on the page."
+    },
+    {
+      "title": "The hybrid worker server",
+      "text": "A new hybrid worker server gets no NAT gateway of its own, which saves that part of the Azure cost. Its way out is tested at the build and after every update. A gateway you already have stays."
+    },
+    {
+      "title": "Smaller news",
+      "text": "An import says when an account looks like an emergency account, and offers to name it as one. Home names a user or role in the administrator roles of its database that PIM Manager didn't make. Nothing is taken away."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "When Azure can't build the server",
+      "text": "The setup of the hybrid worker server first reads whether Azure offers the size and the region to you. If Azure has no room, it says why, and tries the next size when you did not choose one."
+    },
+    {
+      "title": "Requests for temporary access",
+      "text": "When no owner can be asked, the person who asked reads why it waits, in the portal and by mail. The owners are asked as soon as they are known. After 24 hours it ends, and that is said too."
+    },
+    {
+      "title": "The card Support access",
+      "text": "After a support session it shows whether the access to the database is closed, and whether anything of Invardia's access is left in the group that administers the database: when that was read, or why not."
+    },
+    {
+      "title": "An account you chose to delete",
+      "text": "Admin accounts says why an account you chose to delete is still there, and what to do."
+    }
+  ]
+}

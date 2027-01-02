@@ -27,7 +27,9 @@
   🔒 The tenant sent is the REAL one (Resolve-PimLicenseTenantId: the managed identity's own token; an SPN's configured
      tenant), never a value a customer can edit to fetch another tenant's licence.
   The pull token (it only fetches this install's licence; 30 days) is kept in pim.Settings 'LicenceRequestToken', a
-  setting no API or page returns. State for the admin: pim.Settings 'LicenceRequestState'.
+  setting no API or page returns. State for the admin: pim.Settings 'LicenceRequestState'. A SuperAdmin's press on "Request a
+  licence" (Settings > Licence) is pim.Settings 'LicenceRequestAsked': the next run of the job sends that one request, also
+  on an install that never asks by itself.
 #>
 #Requires -Version 5.1
 
@@ -57,7 +59,11 @@ function Get-PimLicenceRequestDecision {
           # knocks with the held licence's id + SHA-256 + the key: Invardia answers 'current' or delivers the re-issue (the
           # superseded path, auto-approved). It NEVER asks for a missing / expired / other licence -- that is this job's own
           # rule above, untouched -- and a Rejected request stays rejected.
-          [bool]$CurrentPull = $false, [bool]$HasKey = $false)
+          [bool]$CurrentPull = $false, [bool]$HasKey = $false,
+          # PRO-WITHOUT-LICENCE-WAITS: a SuperAdmin pressed "Request a licence" (pim.Settings 'LicenceRequestAsked'). One press =
+          # one ask, exactly as a Pro install asks: it passes the "a Community install never asks" stop and an earlier refusal,
+          # nothing else (a request that is waiting is still only pulled; a licence that is valid for long asks nothing).
+          [bool]$Asked = $false)
     $NowUtc = $NowUtc.ToUniversalTime()   # .NET compares DateTimes WITHOUT their kind -- everything here is UTC
     $hint = "$SupersededBy".Trim()
     $curId = if ($License) { "$($License.LicenseId)".Trim() } else { '' }
@@ -103,7 +109,9 @@ function Get-PimLicenceRequestDecision {
     # answers 200 { status: 'Community' }, no row, no mail) -- but ONLY when its user said yes to 'Connect this install to
     # Invardia' (owner rule: no / no answer = nothing that identifies the install is sent). Asked once: state 'Community' =
     # never again by itself; an answer that is not Community is asked again after 24 h at the earliest (no retry storm).
-    if (-not $ProIntended) {
+    if (-not $ProIntended -and -not $Asked) {
+        # what a PERSON asked for on such an install and did not get stays as it is until a person asks again
+        if ("$($State.origin)" -ceq 'person' -and $st -in 'Rejected', 'Expired', 'Error') { return @{ action = 'none'; reason = "the licence a person asked for was not delivered ($st) -- it is asked again only when a person presses Request a licence"; clearHint = $clear } }
         if (-not $CommunityConnected) { return @{ action = 'none'; reason = 'community edition: no licence is requested and nothing is sent (not connected to Invardia; a Pro install holds a licence file or an Invardia install key)'; clearHint = $clear } }
         if ($st -eq 'Community') { return @{ action = 'none'; reason = 'community edition: Invardia confirmed Community -- nothing more to ask'; clearHint = $clear } }
         if ($st -eq 'CommunityError') {
@@ -116,7 +124,7 @@ function Get-PimLicenceRequestDecision {
     # admin clears it (Settings > Licence: "request again", which removes LicenceRequestState) after talking to Invardia.
     # Checked BEFORE the superseded hint: a refused successor (e.g. the old licence was revoked) must not knock every 30 min.
     $rejected = @{ action = 'none'; reason = "Invardia rejected the licence request$(if ("$($State.reason)") { ": $($State.reason)" }) -- contact Invardia, then request again"; clearHint = $clear }
-    if ($st -eq 'Rejected' -and $hint -and -not $clear) { return $rejected }
+    if ($st -eq 'Rejected' -and $hint -and -not $clear -and -not $Asked) { return $rejected }
     # §100.39 / framework §12.6b: a re-issued licence reaches the install by itself -- Invardia auto-approves the successor
     # of a superseded currentLicenceId; the delivery is still verified offline (Test-PimLicenceDelivery).
     if ($hint -and $curId -and -not $clear) {
@@ -126,7 +134,7 @@ function Get-PimLicenceRequestDecision {
     if ($ProHere -and "$($License.Status)" -eq 'Valid' -and $validTo -and $validTo -gt $NowUtc.AddDays($script:PimLicenceRenewDays)) {
         return @{ action = 'none'; reason = "the licence is valid until $($validTo.ToString('yyyy-MM-dd'))"; clearHint = $clear }
     }
-    if ($st -eq 'Rejected') { return $rejected }
+    if ($st -eq 'Rejected' -and -not $Asked) { return $rejected }
     $why = if (-not $License -or "$($License.Status)" -eq 'Missing') { 'no licence is installed' }
            elseif (-not $ProHere) { 'the installed licence is not a Pro licence for this tenant' }
            else { "the licence ends $($validTo.ToString('yyyy-MM-dd')) (within $($script:PimLicenceRenewDays) days)" }
@@ -363,7 +371,12 @@ function Invoke-PimLicenceRequestCycle {
     # that install asks with edition 'community'. A key with NO choice recorded is a Pro install's, exactly as before.
     $ccChoice = ''; if (Get-Command Get-PimCommunityConnectChoice -ErrorAction SilentlyContinue) { $ccChoice = Get-PimCommunityConnectChoice -GetSetting $GetSetting }
     $proIntended = [bool]($hasLicFile -or ($hasKey -and -not $ccChoice) -or $hint -or ($instEd -in @('trial', 'pro')))
-    $d = Get-PimLicenceRequestDecision -Enabled $Enabled -License $lic -ProHere $proHere -State $state -HasToken ([bool]$token) -NowUtc $NowUtc -SupersededBy $hint -ProIntended $proIntended `
+    # PRO-WITHOUT-LICENCE-WAITS: a person's press, good for ONE ask. Taken away before anything is sent, so a run that dies never
+    # sends it twice; one older than a day (the job was off or down) is dropped, not sent days later.
+    $asked = $false; $askRec = $null; if (-not $CurrentPull) { try { $askRec = & $GetSetting 'LicenceRequestAsked' } catch { $askRec = $null } }
+    if ($askRec) { $asked = Test-PimLicenceAskFresh -Ask $askRec -NowUtc $NowUtc; & $SetSetting 'LicenceRequestAsked' '' }
+    $again = if (-not $proIntended -and ($asked -or ($state -and "$($state.origin)" -ceq 'person'))) { ' -- press Request a licence to ask again' } else { '' }
+    $d = Get-PimLicenceRequestDecision -Asked $asked -Enabled $Enabled -License $lic -ProHere $proHere -State $state -HasToken ([bool]$token) -NowUtc $NowUtc -SupersededBy $hint -ProIntended $proIntended `
             -CommunityConnected ($ccChoice -eq 'yes') -CurrentPull ([bool]$CurrentPull) -HasKey $hasKey
     if ($d.clearHint) { & $SetSetting 'LicenceSupersededBy' ''; $hint = '' }   # the successor IS installed
     $save = { param($Status, $Msg, $Extra) $o = [ordered]@{ status = $Status; message = $Msg; updatedUtc = $NowUtc.ToString('o') }
@@ -371,6 +384,7 @@ function Invoke-PimLicenceRequestCycle {
               if ($Extra) { foreach ($k in $Extra.Keys) { $o[$k] = $Extra[$k] } }
               & $SetSetting 'LicenceRequestState' ([pscustomobject]$o); [pscustomobject]$o }
     if ($d.action -eq 'none') { return @{ action = 'none'; ok = $true; state = $state; message = $d.reason } }
+    if (-not $tid -and $asked) { $state = & $save 'Error' "this environment's tenant is not known, so no request was sent$again" ([ordered]@{ origin = 'person' }) }
     if (-not $tid) { return @{ action = $d.action; ok = $false; state = $state; message = "this environment's tenant is not known -- no request is sent" } }
 
     if ($d.action -eq 'community') {
@@ -427,14 +441,14 @@ function Invoke-PimLicenceRequestCycle {
             return @{ action = 'knock'; ok = $true; state = $st; message = $st.message }
         }
         if ("$($r.status)" -notin '200', '201', '202' -or -not "$($r.body.pullToken)") {
-            $st = & $save 'Error' "the licence request could not be sent ($($r.status) $($r.error))" $null
+            $st = & $save 'Error' "the licence request could not be sent ($($r.status) $($r.error))$again" $(if ($asked) { [ordered]@{ origin = 'person' } } else { $null })
             return @{ action = 'knock'; ok = $false; state = $st; message = $st.message }
         }
         & $SetSetting 'LicenceRequestToken' "$($r.body.pullToken)"
         $wait = [Math]::Max(60, [int]"0$($r.body.pollAfterSeconds)")
         $st = & $save 'Pending' "licence requested $($NowUtc.ToString('yyyy-MM-dd')), waiting for Invardia$(if ($d.reason -match '^Invardia re-issued') { " ($($d.reason))" })" ([ordered]@{ requestId = "$($r.body.requestId)"; requestedUtc = $NowUtc.ToString('o'); nextPollUtc = $NowUtc.AddSeconds($wait).ToString('o')
                     # 3.1.92 release review: WHO opened the request -- the updater's current-licence pull pulls only its own
-                    origin = $(if ($CurrentPull) { 'current-pull' } else { 'licence-job' }) })
+                    origin = $(if ($CurrentPull) { 'current-pull' } elseif ($asked) { 'person' } else { 'licence-job' }) })
         if ("$($r.body.status)" -ne 'Approved') { return @{ action = 'knock'; ok = $true; state = $st; message = $st.message } }
         $token = "$($r.body.pullToken)"   # automatic renewal: Approved on the first knock -> pull at once
     }
@@ -444,7 +458,7 @@ function Invoke-PimLicenceRequestCycle {
     $p = & $__licCall 'POST' "$base/api/licence-requests/pull" ([ordered]@{}) @{ 'X-Invardia-Pull-Token' = $token }
     if ("$($p.status)" -eq '401' -or "$($p.status)" -eq '410') {
         & $SetSetting 'LicenceRequestToken' ''
-        $st = & $save 'Expired' 'the request expired at Invardia -- a new one is sent on the next run' $null
+        $st = & $save 'Expired' $(if ($again) { "the request expired at Invardia$again" } else { 'the request expired at Invardia -- a new one is sent on the next run' }) $null
         return @{ action = 'pull'; ok = $false; state = $st; message = $st.message }
     }
     if ("$($p.status)" -notin '200', '202') { $st = & $save 'Pending' "Invardia could not be reached ($($p.status) $($p.error)) -- asked again on the next run" $null; return @{ action = 'pull'; ok = $false; state = $st; message = $st.message } }
@@ -453,7 +467,7 @@ function Invoke-PimLicenceRequestCycle {
         'Approved' {
             if (-not $p.body.licence) { $st = & $save 'Pending' 'approved -- the licence is being signed' $null; return @{ action = 'pull'; ok = $true; state = $st; message = $st.message } }
             $v = Test-PimLicenceDelivery -Delivery $p.body.licence -TenantId $tid -PublicCertB64 $PublicCertB64
-            if (-not $v.ok) { $st = & $save 'Error' "NOT installed: $($v.reason)" $null; return @{ action = 'pull'; ok = $false; state = $st; message = $st.message } }
+            if (-not $v.ok) { $st = & $save 'Error' "NOT installed: $($v.reason)$again" $null; return @{ action = 'pull'; ok = $false; state = $st; message = $st.message } }
             # LICENCE-PRODUCT-SIGNED: the updater's pull replaces the held licence ONLY with one whose SIGNED part names PIM
             if ($CurrentPull -and "$($v.licence.ProductCheck)" -ne 'ok') {
                 & $SetSetting 'LicenceRequestToken' ''

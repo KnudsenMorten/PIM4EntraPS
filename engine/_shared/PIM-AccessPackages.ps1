@@ -831,7 +831,7 @@ function Resolve-PimAccessPackageSubject {
     param([string]$Token, [hashtable]$ByTag)
     $t = "$Token".Trim()
     if ($t -match '@') {
-        $id = Resolve-PimPrincipalId $t
+        $id = if (Get-Command Resolve-PimOwnerId -ErrorAction SilentlyContinue) { Resolve-PimOwnerId $t } else { Resolve-PimPrincipalId $t }   # TYPED-OWNER-1
         if (-not $id) { return $null }
         return [pscustomobject]@{ type = 'user'; id = "$id"; token = $t }
     }

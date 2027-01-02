@@ -71,6 +71,9 @@ function Start-PimBeat {
         $sec = Get-PimBeatSeconds -Value $Seconds
         $out.seconds = $sec
         if ($sec -eq 0) { $out.reason = 'PIM_BEAT_SECONDS=0 -- the beat is off'; return [pscustomobject]$out }
+        # BEAT-FROM-THE-IMAGE-1: the timer comes compiled from the image (Dockerfile, made of the source above); not there or not loadable = compiled here
+        $dll = "$([Environment]::GetEnvironmentVariable('PIM_BEAT_DLL'))".Trim()
+        if ($dll -and -not ('PimProcessBeat' -as [type]) -and (Test-Path -LiteralPath $dll -PathType Leaf)) { try { Add-Type -LiteralPath $dll -ErrorAction Stop } catch { } }
         if (-not ('PimProcessBeat' -as [type])) { Add-Type -TypeDefinition $script:PimBeatTypeSource -Language CSharp -ErrorAction Stop }
         [PimProcessBeat]::Start($x, $sec)
         $out.started = [bool][PimProcessBeat]::Running

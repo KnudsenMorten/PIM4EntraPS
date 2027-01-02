@@ -293,12 +293,16 @@ Function Get-PimEditionUpgradeState {
       channel (UpdateState source 'invardia'). UPGRADE-TO-PRO-PATH-1: an updater on the Community channel
       (source 'invardia-community', every Community install has one) stays PENDING whatever the dates -- it never takes a Pro
       release. A run of an updater with no source recorded (older) after the licence still ends it, as before.
-      Returns @{ pending; since; reason; command }.
+      LICENCE-PAGE-UPGRADE-TEXT: step = what is still to be done while it is pending -- 'installer' ONLY when the updater really
+      is on the Community channel; 'wait' when it was already pointed at Invardia's Pro channel (the record the install
+      wrote: configuredSource, or source with no run yet) and only its next turn is missing; 'unknown' when no record says
+      where the updater looks. '' = nothing to do.
+      Returns @{ pending; since; reason; command; step }.
     #>
     param($Marker, $UpdateState)
     $m = $Marker; if ($m -is [string]) { try { $m = $m | ConvertFrom-Json } catch { $m = $null } }
     $cmd = Get-PimProUpgradeCommand
-    if (-not $m -or "$($m.toEdition)" -ne 'pro') { return [pscustomobject]@{ pending = $false; since = ''; reason = ''; command = $cmd } }
+    if (-not $m -or "$($m.toEdition)" -ne 'pro') { return [pscustomobject]@{ pending = $false; since = ''; reason = ''; command = $cmd; step = '' } }
     $since = "$($m.licensedUtc)"
     $u = $UpdateState; if ($u -is [string]) { try { $u = $u | ConvertFrom-Json } catch { $u = $null } }
     # PIM 100.87 (owner 2026-10-11, a paid install showed "still updates like the Community edition"): the updater's record names its
@@ -307,9 +311,14 @@ Function Get-PimEditionUpgradeState {
     $pending = $true
     # An install whose updater pulls from Invardia IS on the paid update feed -- never pending, whatever the dates say.
     $usrc = if ($u -and $u.PSObject.Properties['source']) { "$($u.source)".Trim() } else { '' }
-    if ($usrc -ieq 'invardia' -and $last) { $pending = $false }
+    # configuredSource = where an install run pointed the updater AFTER its last turn (PIM-UpdateState.ps1 drops it at the next
+    # turn), so when it is there it is the newest truth.
+    $cfg = if ($u -and $u.PSObject.Properties['configuredSource']) { "$($u.configuredSource)".Trim() } else { '' }
+    $channel = if ($cfg) { $cfg } else { $usrc }
+    $step = 'unknown'
+    if ($channel -ieq 'invardia') { if ($usrc -ieq 'invardia' -and $last) { $pending = $false } else { $step = 'wait' } }
     # UPGRADE-TO-PRO-PATH-1: the Community channel's updater ran -- the install is still on the Community channel
-    elseif ($usrc -ieq 'invardia-community') { $pending = $true }
+    elseif ($channel -ieq 'invardia-community') { $pending = $true; $step = 'installer' }
     elseif ($last -and $since) {
         try {
             $ls = [datetime]::Parse($last, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
@@ -318,7 +327,10 @@ Function Get-PimEditionUpgradeState {
         } catch { }
     }
     return [pscustomobject]@{ pending = $pending; since = $since
-        reason = $(if ($pending) { 'the Pro licence is registered; this install does not receive Pro releases until its updater is moved to the Pro update channel' } else { 'the Pro updater runs (it has reported since the licence was registered)' })
+        step = $(if ($pending) { $step } else { '' })
+        reason = $(if ($pending -and $step -eq 'wait') { 'the Pro licence is registered and the updater already uses the Pro update channel: updates follow within about 15 minutes' }
+                   elseif ($pending -and $step -eq 'unknown') { 'the Pro licence is registered; the updater has not said yet where it takes its updates from' }
+                   elseif ($pending) { 'the Pro licence is registered; this install does not receive Pro releases until its updater is moved to the Pro update channel' } else { 'the Pro updater runs (it has reported since the licence was registered)' })
         command = $cmd }
 }
 
@@ -637,6 +649,18 @@ Function Test-PimLicenceUnread {
     # edition then: "Community" is said only when the licence was read and there is no Pro licence.
     param($License)
     return [bool]($License -and $License.PSObject.Properties['Unread'] -and $License.Unread)
+}
+
+Function Test-PimLicenceAskFresh {
+    <# PURE. $true = -Ask (pim.Settings 'LicenceRequestAsked' { by; atUtc }) is a person's press of the last 24 hours. No readable time, or one that lies ahead = $false. #>
+    param([AllowNull()]$Ask, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($Ask -is [string]) { try { $Ask = $Ask | ConvertFrom-Json } catch { return $false } }
+    if (-not $Ask) { return $false }
+    try {
+        $at = if ($Ask.atUtc -is [datetime]) { $Ask.atUtc.ToUniversalTime() } else { [datetimeoffset]::Parse("$($Ask.atUtc)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AssumeUniversal').UtcDateTime }
+        $age = $NowUtc.ToUniversalTime() - $at
+        return [bool]($age.TotalMinutes -gt -10 -and $age.TotalHours -lt 24)
+    } catch { return $false }
 }
 
 Function Test-PimLicenceAwaited {
@@ -1193,7 +1217,7 @@ Function Get-PimLicenseApiBody {
         supportUrl   = "$script:PimProSupportUrl"   # support for paid licences (shown once the environment is Pro)
         command      = "$($m.command)"
         # BUG-277: a Community install that registered a Pro licence and has not got the Pro updater yet -> the page says how.
-        upgrade      = $(try { $mk = $null; $us = $null; if (Get-Command Get-PimSetting -ErrorAction SilentlyContinue) { $mk = Get-PimSetting -Name 'EditionUpgrade'; $us = Get-PimSetting -Name 'UpdateState' }; $ug = Get-PimEditionUpgradeState -Marker $mk -UpdateState $us; [ordered]@{ pending = [bool]($pro -and $ug.pending); since = $ug.since; reason = $ug.reason; command = $ug.command } } catch { [ordered]@{ pending = $false; since = ''; reason = ''; command = '' } })
+        upgrade      = $(try { $mk = $null; $us = $null; if (Get-Command Get-PimSetting -ErrorAction SilentlyContinue) { $mk = Get-PimSetting -Name 'EditionUpgrade'; $us = Get-PimSetting -Name 'UpdateState' }; $ug = Get-PimEditionUpgradeState -Marker $mk -UpdateState $us; [ordered]@{ pending = [bool]($pro -and $ug.pending); since = $ug.since; reason = $ug.reason; command = $ug.command; step = $ug.step } } catch { [ordered]@{ pending = $false; since = ''; reason = ''; command = ''; step = '' } })
         editionLine  = "Free: the community edition for a single tenant. Pro: the licensed features for a single tenant, and the multi-tenant half (managing tenant / managed tenants). Contact $script:PimLicenseContact."
         # key -> { label; scope; ok; grace; state ok|grace|locked; reason; message } for every Pro feature of the catalog
         # (the GUI's "Pro -- contact" notices). Empty when the catalog is not loaded in this process.

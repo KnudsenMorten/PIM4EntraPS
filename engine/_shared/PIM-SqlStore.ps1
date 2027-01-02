@@ -934,6 +934,8 @@ IF COL_LENGTH('pim.TenantCache','UpdatedUtc') IS NULL ALTER TABLE pim.TenantCach
         $__ag = Initialize-PimAccessGrantStore -ConnectionString $ConnectionString
         foreach ($__agl in @($__ag.lines)) { Write-Warning "[store] $__agl" }
     }
+    # WORKER-OWN-LIST-1: the server worker's view and procedures. Never fails the open: without them the worker goes the old way.
+    if (Get-Command Initialize-PimWorkerStore -ErrorAction SilentlyContinue) { [void](Initialize-PimWorkerStore -ConnectionString $ConnectionString) }
     # Framework §12.23 run 2 prerequisite (PIM 100.156): the publish job's control view (REQ-Y licence row) was refreshed
     # by the MANAGER at every start -- a CREATE OR ALTER VIEW the web app may not run once it has no DDL right. The schema
     # step (the updater, before every roll) refreshes it now; a store without the view is left alone (the refresh SQL
@@ -1260,6 +1262,54 @@ function Initialize-PimNamingConventionSeed {
     }
 }
 
+# WORKER-OWN-LIST-1: the server worker reads and writes its settings, lists and audit lines through its own view and procedures (PIM-WorkerStore.ps1)
+# where the database has them. In every other process, and in a copy without that file, nothing below changes.
+function Test-PimSqlWorkerProcess { <# Is this process the server worker (scheduler instance hybrid*)? #> return ("$env:PIM_SCHED_INSTANCE".Trim() -like 'hybrid*' -and [bool](Get-Command Get-PimWorkerStoreWay -ErrorAction SilentlyContinue)) }
+function Get-PimSqlDatabaseLookName { <# PURE. LITERAL. pim.Settings: what the last look of the database job found that PIM did not make, for the customer's own page. #> return 'DatabaseLook' }
+function Get-PimSqlDatabaseLookNotice {
+    <#
+      PURE. The line on the customer's own Health page, and beside the result of the update, from that record: what is there that PIM Manager did not make, by
+      name. waits = $false: only database users, database roles and rights given by hand: everything went on, and the line says so. waits = $true: something else,
+      or not everything could be read: what waits for it, and what to do. $null = nothing to say (no record, or the last look was good).
+    #>
+    param([AllowNull()][object]$Value)
+    if ($Value -is [string]) { $Value = $(if ("$Value".Trim()) { $Value | ConvertFrom-Json } else { $null }) }
+    if ($null -eq $Value -or [bool]$Value.ok) { return $null }
+    $o = [ordered]@{ id = 'database-look'; sev = 'amber'; tab = 'enginelogs'; blocking = $false; waits = $true; text = '' }
+    $wait = @($Value.held | Where-Object { "$_" }) -join ', '
+    $rest = $(if ($wait) { " Until somebody looked at it, these wait: $wait. Everything else goes on." } else { ' Everything else goes on.' })
+    if (-not [bool]$Value.read) {
+        $o.text = "PIM Manager could not see everything in its own database, so it does not know whether something there is not its own.$rest What to do: nothing now, the next run of the database job looks again. Is this line still here tomorrow? Ask Invardia support."
+        return $o
+    }
+    $many = { param([string]$k) $c = 0; [void][int]::TryParse("$($Value.counts.$k)", [ref]$c); $c }
+    $known = @($Value.names | Where-Object { $_ -and "$($_.k)" -in 'strongOther', 'rightOther' } | ForEach-Object { "the $(if ("$($_.i)") { 'user' } else { 'database role' }) '$($_.n)' with the $(if ("$($_.k)" -eq 'strongOther') { 'role' } else { 'right' }) $("$($_.r)" -replace '\|', ' and ')" })
+    $more = (& $many 'strongOther') + (& $many 'rightOther') - $known.Count
+    if ($more -gt 0) { $known += "$more $(if ($known.Count) { 'more' } else { 'database user(s), role(s) or right(s)' })" }
+    $ask = 'Does nobody in your company know it? Then ask your database administrator.'
+    if ([bool]$Value.goOn) {
+        $o.sev = 'info'; $o.waits = $false
+        $o.text = "In its own database PIM Manager found something it did not make: $($known -join '; '). It keeps what it has, and everything went on. $ask"
+        return $o
+    }
+    $say = [ordered]@{ dbTriggers = @('runs at changes to the database', 'trigger')
+        tableTriggersOther = @('runs at changes to a table of PIM Manager', 'trigger'); signedOther = @('has a signature that PIM Manager did not put there', 'procedure'); numbered = @('has more than one version', 'procedure')
+        ownOther = @('stands in the place of the part that gives rights', 'object') }
+    $parts = @(foreach ($k in $say.Keys) {
+        $c = & $many $k; if ($c -lt 1) { continue }
+        $nm = @($Value.names | Where-Object { $_ -and "$($_.k)" -eq $k } | ForEach-Object { "'$($_.n)'" -replace " on the table ([^']+)'$", "' on the table '`$1'" })
+        "$c $($say[$k][1])$(if ($c -ne 1) { 's' }) that $(if ($c -ne 1) { switch -Regex ($say[$k][0]) { '^has ' { $_ -replace '^has', 'have'; break } default { $_ -replace '^(run|stand)s', '$1' } } } else { $say[$k][0] })$(if ($nm.Count) { ": $($nm -join ', ')" })" })
+    $o.text = "In the database of PIM Manager is something it did not make: $($parts -join '; '). PIM Manager takes nothing away by itself.$rest You don't have to do anything: Invardia follows it up. Do you know who made it? Tell Invardia support. The next run of the database job looks again.$(if ($known.Count) { " Also not made by PIM Manager: $($known -join '; '). Nothing waits for that. $ask" })"
+    return $o
+}
+
+function Get-PimSqlSettingSource {
+    <# From where this process reads settings: the table, or the worker's view. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Name = '')
+    if (Test-PimSqlWorkerProcess) { return (Get-PimWorkerSettingSource -ConnectionString $ConnectionString -Name $Name) }
+    return 'pim.Settings'
+}
+
 # --- tenant-list cache (pim.TenantCache) -------------------------------------------
 function Set-PimSqlTenantCache {
     # Upsert one cache kind. -Value is the whole document (e.g. @{ refreshedUtc; items }).
@@ -1269,6 +1319,7 @@ function Set-PimSqlTenantCache {
           [AllowNull()][string]$ValueJson = $null)
     $json = if ($PSBoundParameters.ContainsKey('ValueJson')) { $(if ("$ValueJson" -ne '') { $ValueJson } else { $null }) }
             elseif ($null -ne $Value) { $Value | ConvertTo-Json -Depth 12 -Compress } else { $null }
+    if ((Test-PimSqlWorkerProcess) -and (Invoke-PimWorkerCacheWrite -ConnectionString $ConnectionString -Kind $Kind -ValueJson $json -RefreshedUtc $RefreshedUtc)) { return }
     [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql @"
 MERGE pim.TenantCache AS t USING (SELECT @k AS Kind) AS s ON t.Kind = s.Kind
 WHEN MATCHED THEN UPDATE SET ValueJson=@v, RefreshedUtc=@r, UpdatedUtc=SYSUTCDATETIME()
@@ -2399,7 +2450,9 @@ function Get-PimSqlRows {
     # DAMAGED-LINE-1: a line that cannot be read stops the read and is named, so no run and no save takes the rest for the whole list.
     # Only a page that shows the list gives -Damaged: the keys of the damaged lines go in there, and the other lines come back.
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Entity, [AllowNull()][AllowEmptyCollection()][System.Collections.Generic.List[string]]$Damaged = $null)
-    $raw = Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql "SELECT [Key], DataJson FROM pim.Rows WHERE Entity = @e ORDER BY [Key]" -Parameters @{ e = $Entity }
+    # ONE-SAVE-1: while the Manager checks several lists of one save, a list it already checked is read as it will be saved
+    $raw = if ($script:PimRowsOfThisSave -is [hashtable] -and $script:PimRowsOfThisSave.ContainsKey($Entity)) { $script:PimRowsOfThisSave[$Entity] }
+           else { Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql "SELECT [Key], DataJson FROM pim.Rows WHERE Entity = @e ORDER BY [Key]" -Parameters @{ e = $Entity } }
     # §97.1: parsed 200 rows per ConvertFrom-Json call, not one call per row (a 400-row entity was ~1 s of parser start-up,
     # read twice per commit). Same objects, same order; a row whose JSON does not parse alone still fails the read.
     $have = @($raw | Where-Object { "$($_.DataJson)".Trim() })
@@ -2474,26 +2527,42 @@ WHEN NOT MATCHED THEN INSERT (Entity, [Key], DataJson, UpdatedUtc) VALUES (@e, @
 function Set-PimSqlRow {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Entity, [Parameter(Mandatory)][string]$Key, [object]$Data)
     $json = if ($null -ne $Data) { $Data | ConvertTo-Json -Depth 12 -Compress } else { '{}' }
-    Invoke-PimSqlJournaledRowWrite -ConnectionString $ConnectionString -Entity $Entity -Key $Key -Json $json
+    try { Invoke-PimSqlJournaledRowWrite -ConnectionString $ConnectionString -Entity $Entity -Key $Key -Json $json }
+    catch { if ((Test-PimSqlWorkerProcess) -and "$($_.Exception.Message)" -match 'permission was denied') { Add-PimWorkerStoreNote -What 'row' -Name $Entity }; throw }
 }
 
 function Update-PimSqlRow {
     <#
       Changes only the columns in -Change on the row as it is stored NOW, and only while the columns in -OnlyIf still have the
       value the caller saw (RFA-BLOCK-UNDONE-1: a switch-off made in between is never written over). Two tries, then it gives
-      up. Returns $true = written, $false = the row is gone or was changed. Journaled like every other write.
+      up. Returns $true = written, $false = the row is gone or was changed. Journaled like every other write. -Drop: columns that go.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Entity, [Parameter(Mandatory)][string]$Key,
-          [Parameter(Mandatory)][System.Collections.IDictionary]$Change, [System.Collections.IDictionary]$OnlyIf = @{})
+          [Parameter(Mandatory)][System.Collections.IDictionary]$Change, [System.Collections.IDictionary]$OnlyIf = @{}, [string[]]$Drop = @())
     foreach ($try in 1, 2) {
         $raw = Invoke-PimSqlScalar -ConnectionString $ConnectionString -Sql 'SELECT DataJson FROM pim.Rows WHERE Entity=@e AND [Key]=@k' -Parameters @{ e = $Entity; k = $Key }
         if ($null -eq $raw -or $raw -is [DBNull]) { return $false }
         $row = "$raw" | ConvertFrom-Json
         foreach ($c in $OnlyIf.Keys) { if ("$($row.$c)".Trim() -ine "$($OnlyIf[$c])".Trim()) { return $false } }
         foreach ($c in $Change.Keys) { $row | Add-Member -NotePropertyName $c -NotePropertyValue $Change[$c] -Force }
+        foreach ($c in $Drop) { if ($c -and -not $Change.Contains($c)) { $row.PSObject.Properties.Remove($c) } }
         if (Invoke-PimSqlJournaledRowWrite -ConnectionString $ConnectionString -Entity $Entity -Key $Key -Json ($row | ConvertTo-Json -Depth 12 -Compress) -IfStored "$raw") { return $true }
     }
     return $false
+}
+
+function Remove-PimSqlRowWhen {
+    <#
+      KEEP-NEWER-1: takes a line away only when -While says yes to the line as it is stored, and only while it is still exactly that line.
+      Returns the line that was taken away, or $null: it is gone, it says something else, or it was changed at that very moment (it stays).
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Entity, [Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][scriptblock]$While)
+    $raw = Invoke-PimSqlScalar -ConnectionString $ConnectionString -Sql 'SELECT DataJson FROM pim.Rows WHERE Entity=@e AND [Key]=@k' -Parameters @{ e = $Entity; k = $Key }
+    if ($null -eq $raw -or "$raw".Trim() -eq '') { return $null }
+    $row = "$raw" | ConvertFrom-Json
+    if (-not (& $While $row)) { return $null }
+    if (-not (Invoke-PimSqlJournaledRowWrite -ConnectionString $ConnectionString -Entity $Entity -Key $Key -Remove -IfStored "$raw")) { return $null }
+    return $row
 }
 
 function Remove-PimSqlRow {
@@ -2528,6 +2597,25 @@ function Add-PimRequestQueueCommit {
     if (Get-Command Add-PimRequestCommit -ErrorAction SilentlyContinue) { Add-PimRequestCommit -CommitId ("$QueueId".Trim().Replace('-', '')) }
 }
 
+function Get-PimSqlQueueRequestTie {
+    <#
+      KEEP-NEWER-QUEUE-1. The web app only: one request switches an account off and takes its rights away. Remembers the account changes this
+      request queues, and returns for a right that is taken away the id of the account change it goes along with, '' = it stands by itself.
+      The list of the request (PIM_RequestCommitIds) is a new one for every request, so nothing of an earlier request is ever found.
+    #>
+    param([Parameter(Mandatory)][object]$Change)
+    $list = $global:PIM_RequestCommitIds
+    if ($list -isnot [System.Collections.Generic.List[string]] -or $null -eq $Change.payload) { return '' }
+    $p = [pscustomobject]$Change.payload; $mine = $global:PIM_RequestAccountChanges
+    if ($mine -isnot [hashtable] -or -not [object]::ReferenceEquals($mine.request, $list)) { $mine = @{ request = $list; ids = @{} }; $global:PIM_RequestAccountChanges = $mine }
+    if ("$($Change.entity)" -eq 'Account-Definitions-Admins' -and "$($Change.op)" -eq 'Update') {
+        foreach ($n in "$($p.UserPrincipalName)", "$($Change.key)") { if ($n.Trim()) { $mine.ids[$n.Trim().ToLowerInvariant()] = "$($Change.id)" } }
+        return ''
+    }
+    if ("$($Change.entity)" -ne 'PIM-Assignments-Admins' -or "$($p.Action)" -ne 'Remove') { return '' }
+    return "$($mine.ids["$($p.Username)".Trim().ToLowerInvariant()])"
+}
+
 function Add-PimSqlQueueChange {
     # §65 -- carries Kind/Origin/Justification. Both dimensions default at the DDL level to
     # DesiredState/Proposal, so a caller built before §65 (or one that passes a bare change record)
@@ -2536,10 +2624,12 @@ function Add-PimSqlQueueChange {
     # committed -- committing is an operator act on a stored row (§65.7), never a property of the
     # insert. A caller that could mint a committed entry would bypass the whole review surface.
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][object]$Change)
+    $tie = Get-PimSqlQueueRequestTie -Change $Change
     $payload = if ($null -ne $Change.payload) { $Change.payload | ConvertTo-Json -Depth 12 -Compress } else { $null }
     $kind    = if ("$($Change.kind)".Trim())   { "$($Change.kind)" }   else { 'DesiredState' }
     $origin  = if ("$($Change.origin)".Trim()) { "$($Change.origin)" } else { 'Proposal' }
     $just    = if ("$($Change.justification)".Trim()) { "$($Change.justification)" } else { $null }
+    if ($tie) { if ("$just".Length -gt 950) { $just = $just.Substring(0, 947) + '...' }; $just = "$just [with $tie]".Trim() }   # beside the reason and never in the payload: an engine of an older version writes every field of the payload on the line
     $enq     = ConvertTo-PimSqlUtcDateTime $Change.enqueuedUtc
     [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql @"
 INSERT INTO pim.ChangeQueue (Id, Entity, [Key], Op, Payload, EnqueuedUtc, [By], Status, Kind, Origin, Justification)
@@ -2555,7 +2645,8 @@ function Add-PimSqlQueueChangeIfAbsent {
       🔴 BUG-212 (§33.28) -- DE-DUPLICATED ENQUEUE. Discovery proposes the same items every day (discovery-entra
       runs daily with -GetLiveRoles and proposed ~130 Creates each run); only COMMITTED rows are drained, so every
       un-reviewed proposal was added again the next day and pending rows piled up. This inserts ONLY when no
-      OPEN entry (pending / committed / applying / failed -- anything not applied or discarded) exists for the same
+      OPEN entry (pending / committed / applying / failed -- anything not applied or discarded, and not closed as
+      "not done, because ...": nothing carries that one out any more, so a new request is a new entry) exists for the same
       Entity + Key + Op, in ONE statement (INSERT ... WHERE NOT EXISTS), so two runners cannot both insert it.
       Returns $true when a row was added, $false when an open duplicate already exists. THROWS on a store error.
     #>
@@ -2568,7 +2659,8 @@ function Add-PimSqlQueueChangeIfAbsent {
 INSERT INTO pim.ChangeQueue (Id, Entity, [Key], Op, Payload, EnqueuedUtc, [By], Status, Kind, Origin, Justification)
 SELECT @id, @e, @k, @op, @p, @enq, @by, 'pending', @kind, @origin, @just
 WHERE NOT EXISTS (SELECT 1 FROM pim.ChangeQueue WITH (UPDLOCK, HOLDLOCK)
-                  WHERE Entity=@e AND [Key]=@k AND Op=@op AND Status IN ('pending','committed','applying','failed'));
+                  WHERE Entity=@e AND [Key]=@k AND Op=@op
+                    AND (Status IN ('pending','committed','applying') OR (Status = 'failed' AND ISNULL(LastError, N'') NOT LIKE N'not done, because %')));
 "@ -Parameters @{ id = [guid]$Change.id; e = "$($Change.entity)"; k = "$($Change.key)"; op = "$($Change.op)"; p = $payload; enq = (ConvertTo-PimSqlUtcDateTime $Change.enqueuedUtc); by = "$($Change.by)"; kind = $kind; origin = $origin; just = $just }
     if ([int]$n -gt 0) { Add-PimRequestQueueCommit -QueueId "$($Change.id)" }
     if ([int]$n -gt 0 -and $global:PIM_SignedRequestCapture -and (Get-Command Save-PimSignedRequestForQueue -ErrorAction SilentlyContinue)) { [void](Save-PimSignedRequestForQueue -ConnectionString $ConnectionString -QueueId "$($Change.id)" -Role requester) }
@@ -2728,10 +2820,12 @@ function Get-PimSqlQueue {
     if ($Limit -gt 0) { $raw = @($raw) ; [array]::Reverse($raw) }
     $iso = { param($v) if ($null -ne $v -and "$v".Trim()) { ([datetime]$v).ToString('o') } else { '' } }
     return @($raw | ForEach-Object {
-        [pscustomobject]@{ id = "$($_.Id)"; entity = "$($_.Entity)"; key = "$($_.Key)"; op = "$($_.Op)"
+        $why = "$($_.Justification)"; $with = ''
+        if ($why -match ' ?\[with ([0-9a-f-]{36})\]$') { $with = $Matches[1]; $why = $why.Substring(0, $why.Length - $Matches[0].Length) }   # the tie to the account change of the same request, no words of the person
+        [pscustomobject]@{ id = "$($_.Id)"; entity = "$($_.Entity)"; key = "$($_.Key)"; op = "$($_.Op)"; with = $with
             payload = $(if ("$($_.Payload)".Trim()) { $_.Payload | ConvertFrom-Json } else { $null })
             enqueuedUtc = (& $iso $_.EnqueuedUtc); by = "$($_.By)"; status = "$($_.Status)"
-            kind = "$($_.Kind)"; origin = "$($_.Origin)"; justification = "$($_.Justification)"
+            kind = "$($_.Kind)"; origin = "$($_.Origin)"; justification = $why
             committedBy = "$($_.CommittedBy)"; committedUtc = (& $iso $_.CommittedUtc)
             attempts = [int]"$(if ($null -ne $_.Attempts) { $_.Attempts } else { 0 })"
             lastAttemptUtc = (& $iso $_.LastAttemptUtc); lastError = "$($_.LastError)"
@@ -2835,6 +2929,46 @@ UPDATE pim.ChangeQueue
 }
 
 # --- the drain: apply COMMITTED desired-state entries to pim.Rows ----------------
+function Get-PimSqlQueueWritePlanTx {
+    <#
+      KEEP-NEWER-QUEUE-1: Resolve-PimQueueWrite with what the store knows, read inside the caller's transaction: the line as it is now, and
+      from the change journal how it was when this was queued. So an entry that an older version queued is judged in the same way.
+    #>
+    param([Parameter(Mandatory)][System.Data.Common.DbConnection]$Connection, [Parameter(Mandatory)][System.Data.Common.DbTransaction]$Transaction,
+          [Parameter(Mandatory)][object]$Change, [AllowNull()][string]$StoredJson)
+    $ask = {
+        param($sql, $params)
+        $cmd = $Connection.CreateCommand(); $cmd.Transaction = $Transaction; $cmd.CommandText = $sql
+        foreach ($k in $params.Keys) { [void]$cmd.Parameters.AddWithValue("@$k", $params[$k]) }
+        $r = $cmd.ExecuteReader()
+        try { while ($r.Read()) { $o = [ordered]@{}; for ($i = 0; $i -lt $r.FieldCount; $i++) { $o[$r.GetName($i)] = $(if ($r.IsDBNull($i)) { $null } else { $r.GetValue($i) }) }; [pscustomobject]$o } } finally { $r.Dispose() }
+    }
+    $line = { param($json) if ("$json".Trim()) { "$json" | ConvertFrom-Json } else { $null } }
+    $id = [guid]"$($Change.id)"; $entity = "$($Change.entity)"
+    $later = @(& $ask @'
+SELECT j.BeforeJson, j.AfterJson, j.InitiatedBy, j.Source, j.CommittedUtc, CASE WHEN j.CommittedUtc <= DATEADD(second, 5, m.EnqueuedUtc) THEN 1 ELSE 0 END AS Soon,
+       CASE WHEN j.Source = N'queue' AND EXISTS (SELECT 1 FROM pim.ChangeQueue q WHERE q.Id <> m.Id AND q.EnqueuedUtc <= m.EnqueuedUtc AND LOWER(REPLACE(CONVERT(NVARCHAR(36), q.Id), N'-', N'')) = LOWER(j.CommitId)) THEN 1 ELSE 0 END AS Older,
+       CASE WHEN j.Source = N'owner' OR (j.Source = N'gui' AND j.Entity = N'Account-Definitions-Admins' AND EXISTS (SELECT 1 FROM pim.AuditEvents a WHERE a.Action = N'owner.extend' AND a.Result = N'ok' AND a.Actor = j.InitiatedBy
+            AND a.Ts BETWEEN DATEADD(second, -5, j.CommittedUtc) AND DATEADD(second, 60, j.CommittedUtc) AND a.AfterJson LIKE N'%"as"%owner of %')) THEN 1 ELSE 0 END AS AsOwner
+  FROM pim.CommitJournal j CROSS JOIN pim.ChangeQueue m
+ WHERE m.Id = @id AND j.Entity = @e AND j.[Key] = @k AND j.CommittedUtc > m.EnqueuedUtc ORDER BY j.Id;
+'@ @{ id = $id; e = $entity; k = "$($Change.key)" } | ForEach-Object {
+            [pscustomobject]@{ before = (& $line $_.BeforeJson); after = (& $line $_.AfterJson); soon = [bool]$_.Soon; older = [bool]$_.Older; asOwner = [bool]$_.AsOwner; by = "$($_.InitiatedBy)"; source = "$($_.Source)"; utc = [datetime]$_.CommittedUtc; at = ([datetime]$_.CommittedUtc).ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } })
+    $now = & $line $StoredJson
+    $more = @{}
+    $upn = Get-PimQueueField $Change.payload 'UserPrincipalName'
+    if ($entity -eq 'Account-Definitions-Admins' -and $upn -and (Get-PimQueueField $now 'UserPrincipalName') -ine $upn) {
+        $more.Others = @(& $ask 'SELECT [Key], DataJson FROM pim.Rows WITH (UPDLOCK, HOLDLOCK) WHERE Entity = @e AND [Key] <> @k AND CASE WHEN ISJSON(DataJson) = 1 THEN JSON_VALUE(DataJson, ''$.UserPrincipalName'') END = @u;' @{ e = $entity; k = "$($Change.key)"; u = $upn } |
+                ForEach-Object { [pscustomobject]@{ key = "$($_.Key)"; line = (& $line $_.DataJson) } })
+    }
+    $tie = $(if ($Change.PSObject.Properties['with']) { "$($Change.with)" } else { '' })   # the account change of the same request, '' = it stands by itself
+    if ($tie) { $accounts = @(& $ask 'SELECT [Key], Payload, Status, LastError FROM pim.ChangeQueue WHERE Id = @w;' @{ w = [guid]$tie } |
+                ForEach-Object { [pscustomobject]@{ key = "$($_.Key)"; upn = (Get-PimQueueField (& $line $_.Payload) 'UserPrincipalName'); status = "$($_.Status)"; why = "$($_.LastError)" } })
+        $more.KeptWhy = Get-PimQueueKeptWhy -Change $Change -Accounts $accounts
+    }
+    return (Resolve-PimQueueWrite -Change $Change -Now $now -Was (Get-PimQueueWas -Change $Change -Now $now -Later $later) @more)
+}
+
 function Invoke-PimSqlCommit {
     <#
       🔴 BUG-152 -- REWRITTEN. The previous version ended with:
@@ -2905,19 +3039,30 @@ function Invoke-PimSqlCommit {
                         -InitiatedBy $(if ("$($ch.by)".Trim()) { "$($ch.by)" } else { $who }) `
                         -ApprovedBy $(if ("$($ch.committedBy)".Trim() -and "$($ch.committedBy)" -ne "$($ch.by)") { "$($ch.committedBy)" } else { '' })
             $qBefore = Get-PimRowJsonTx -Connection $c -Transaction $tx -Entity "$($ch.entity)" -Key "$($ch.key)"
-            if ("$($ch.op)" -eq 'Remove') {
-                [void](& $exec "DELETE FROM pim.Rows WHERE Entity=@e AND [Key]=@k" @{ e = "$($ch.entity)"; k = "$($ch.key)" })
-                if ($null -ne $qBefore) { Add-PimCommitJournalRowTx -Connection $c -Transaction $tx -Entity "$($ch.entity)" -Key "$($ch.key)" -Op Remove -BeforeJson $qBefore -AfterJson $null -Context $qCtx }
-            } else {
-                $json = if ($null -ne $ch.payload) { $ch.payload | ConvertTo-Json -Depth 12 -Compress } else { '{}' }
+            # KEEP-NEWER-QUEUE-1: what is written is decided on the line as it is now, inside this transaction.
+            $plan = Get-PimSqlQueueWritePlanTx -Connection $c -Transaction $tx -Change $ch -StoredJson $qBefore
+            $qKey = "$($plan.key)"; if ($qKey -cne "$($ch.key)") { $qBefore = Get-PimRowJsonTx -Connection $c -Transaction $tx -Entity "$($ch.entity)" -Key $qKey }
+            if ($plan.do -eq 'notdone') {
+                $why = "not done, because $($plan.why)"
+                $n = & $exec "UPDATE pim.ChangeQueue SET Status='failed', Attempts=Attempts+1, LastAttemptUtc=SYSUTCDATETIME(), LastError=@e WHERE Id=@id AND Status='committed';" @{ id = $id; e = $why }
+                if ([int]$n -ne 1) { throw "entry was claimed by another drain (status changed under us)" }
+                $tx.Commit(); $tx = $null; $failedN++
+                $results.Add([pscustomobject]@{ id = "$($ch.id)"; entity = "$($ch.entity)"; key = "$($ch.key)"; outcome = 'failed'; error = $why })
+                continue
+            }
+            if ($plan.do -eq 'delete') {
+                [void](& $exec "DELETE FROM pim.Rows WHERE Entity=@e AND [Key]=@k" @{ e = "$($ch.entity)"; k = $qKey })
+                if ($null -ne $qBefore) { Add-PimCommitJournalRowTx -Connection $c -Transaction $tx -Entity "$($ch.entity)" -Key $qKey -Op Remove -BeforeJson $qBefore -AfterJson $null -Context $qCtx }
+            } elseif ($plan.do -eq 'write') {
+                $json = $plan.line | ConvertTo-Json -Depth 12 -Compress
                 [void](& $exec @"
 MERGE pim.Rows AS t USING (SELECT @e AS Entity, @k AS [Key]) AS s
   ON t.Entity = s.Entity AND t.[Key] = s.[Key]
 WHEN MATCHED THEN UPDATE SET DataJson = @d, UpdatedUtc = SYSUTCDATETIME()
 WHEN NOT MATCHED THEN INSERT (Entity, [Key], DataJson, UpdatedUtc) VALUES (@e, @k, @d, SYSUTCDATETIME());
-"@ @{ e = "$($ch.entity)"; k = "$($ch.key)"; d = $json })
-                if ($null -eq $qBefore) { Add-PimCommitJournalRowTx -Connection $c -Transaction $tx -Entity "$($ch.entity)" -Key "$($ch.key)" -Op Add -BeforeJson $null -AfterJson $json -Context $qCtx }
-                elseif (-not [string]::Equals($qBefore, $json, [StringComparison]::Ordinal)) { Add-PimCommitJournalRowTx -Connection $c -Transaction $tx -Entity "$($ch.entity)" -Key "$($ch.key)" -Op Modify -BeforeJson $qBefore -AfterJson $json -Context $qCtx }
+"@ @{ e = "$($ch.entity)"; k = $qKey; d = $json })
+                if ($null -eq $qBefore) { Add-PimCommitJournalRowTx -Connection $c -Transaction $tx -Entity "$($ch.entity)" -Key $qKey -Op Add -BeforeJson $null -AfterJson $json -Context $qCtx }
+                elseif (-not [string]::Equals($qBefore, $json, [StringComparison]::Ordinal)) { Add-PimCommitJournalRowTx -Connection $c -Transaction $tx -Entity "$($ch.entity)" -Key $qKey -Op Modify -BeforeJson $qBefore -AfterJson $json -Context $qCtx }
             }
             $done++
             if ($FailAfter -ge 0 -and $done -gt $FailAfter) { throw "FailAfter=$FailAfter test seam" }
@@ -2932,7 +3077,7 @@ UPDATE pim.ChangeQueue
 "@ @{ id = $id; who = $who }
             if ([int]$n -ne 1) { throw "entry was claimed by another drain (status changed under us)" }
             $tx.Commit(); $tx = $null
-            $applied++; $affected++
+            $applied++; if ($plan.do -ne 'nothing') { $affected++ }
             $results.Add([pscustomobject]@{ id = "$($ch.id)"; entity = "$($ch.entity)"; key = "$($ch.key)"; outcome = 'applied'; error = '' })
         } catch {
             $err = "$($_.Exception.Message)"
@@ -2986,6 +3131,20 @@ UPDATE pim.ChangeQueue
 
     return [pscustomobject]@{ applied = $applied; failed = $failedN; retrying = $retrying
         unrecorded = $unrecorded; rowsAffected = $affected; results = @($results.ToArray()) }
+}
+
+function Sort-PimDepartmentLines {
+    <#
+      PURE (DEPT-ONE-LINE-1). A department can stand on more than one line: its own line, and a line for each group it has (with a GroupTag).
+      Returns the lines so that the one that counts for the owners comes LAST, for the page and for every job: the own line when it names
+      an owner, else the last line that names one. A line without an owner never hides one that has an owner. Otherwise the order stays.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Rows = @())
+    $cell = { param($r, $n) if ($r -is [System.Collections.IDictionary]) { "$($r[$n])".Trim() } else { "$($r.$n)".Trim() } }
+    return @(@($Rows) | Where-Object { $null -ne $_ } | Sort-Object -Stable -Property {
+        $r = $_; $own = -not (& $cell $r 'GroupTag')
+        $named = [bool]@('Owners', 'DeptOwner', 'DepartmentOwner', 'ManagerEmail' | Where-Object { & $cell $r $_ }).Count
+        [int]$own + 2 * [int]$named })
 }
 
 function Get-PimStoreRowKey {
@@ -3251,16 +3410,21 @@ function Set-PimSqlEntityRowsTransactional {
         [scriptblock]$AlsoInTransaction = $null,
         # SAVE-ONLY-OWN-1: the lines as the caller read them. When the list in the store is no longer that list, nothing is
         # saved and the error says so (Test-PimSqlListChangedError). Every caller that read the list first passes it.
-        [AllowNull()][AllowEmptyCollection()][object[]]$SeenRows = $null
+        [AllowNull()][AllowEmptyCollection()][object[]]$SeenRows = $null,
+        # ONE-SAVE-1: the caller's open connection and transaction (Invoke-PimSqlTogether). Then this list is written in that
+        # transaction, and only the caller commits it or rolls it back.
+        [AllowNull()][object]$Connection = $null,
+        [AllowNull()][object]$Transaction = $null
     )
     $base = if ("$Base".Trim()) { $Base } else { $Entity }
-    $c = New-PimSqlConnection -ConnectionString $ConnectionString
+    $own = $null -eq $Connection
+    if (-not $own -and $null -eq $Transaction) { throw "$Entity was not saved: a save together with other lists needs their transaction." }
+    $c = if ($own) { New-PimSqlConnection -ConnectionString $ConnectionString } else { $Connection }
     $tx = $null
+    $atCommit = $false
     try {
-        $c.Open()
-        $tx = $c.BeginTransaction()
+        if ($own) { $c.Open(); $tx = $c.BeginTransaction() } else { $tx = $Transaction }
         $stmts = 0
-        $atCommit = $false
 
         # §97.1: the round trips this replace made (SqlConnection statistics; a fake connection has none -> -1).
         $statsErr = ''; try { $c.StatisticsEnabled = $true } catch { $statsErr = "$($_.Exception.Message)" }
@@ -3334,8 +3498,7 @@ function Set-PimSqlEntityRowsTransactional {
         $batches = Invoke-PimSqlEntityRowBatchTx -Connection $c -Transaction $tx -Entity $Entity -Items @($items.ToArray()) -FailAfter $FailAfter
         if ($AlsoInTransaction) { [void](& $AlsoInTransaction $c $tx) }
 
-        $atCommit = $true
-        $tx.Commit()
+        if ($own) { $atCommit = $true; $tx.Commit() }
         $rt = -1; $rtWhy = ''
         try {
             $st = $c.RetrieveStatistics()
@@ -3346,7 +3509,7 @@ function Set-PimSqlEntityRowsTransactional {
         # commands = statements sent on this connection after the open: the read + one per batch (+ begin/commit by the driver)
         return @{ rowCount = $submitted.Count; removed = $removed; written = $written; batches = [int]$batches; commands = 1 + [int]$batches; roundTrips = $rt; roundTripsNote = $rtWhy }
     } catch {
-        if ($tx) { try { $tx.Rollback() } catch { Write-Warning "  [sql] transaction rollback failed: $($_.Exception.Message)" } }
+        if ($tx -and $own) { try { $tx.Rollback() } catch { Write-Warning "  [sql] transaction rollback failed: $($_.Exception.Message)" } }
         if ($atCommit) { $_.Exception.Data['PimCommitUnknown'] = $true }   # the answer to the last step got lost: it may have been saved
         throw
     } finally {
@@ -3357,8 +3520,32 @@ function Set-PimSqlEntityRowsTransactional {
         # CSV import died halfway with "The session limit for the database is 300 and has been
         # reached" on a Basic-tier database, after that morning's deploys, the Manager and the
         # tick job had each left sessions behind.
-        if ($c) { $c.Close(); $c.Dispose() }
+        if ($c -and $own) { $c.Close(); $c.Dispose() }
     }
+}
+
+function Invoke-PimSqlTogether {
+    <#
+      ONE-SAVE-1: several lists of one save in ONE transaction. -Parts: script blocks { param($Connection, $Transaction) }, run in this
+      order; every list writes itself with Set-PimSqlEntityRowsTransactional -Connection -Transaction. All parts are saved, or none:
+      whatever a part throws, and a lost connection or a stop on the way, leaves the database as it was. Returns what each part gave
+      back, in order. When the answer to the last step is lost, the error says so (PimCommitUnknown), like a save of one list.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock[]]$Parts)
+    $c = New-PimSqlConnection -ConnectionString $ConnectionString
+    $tx = $null; $atCommit = $false
+    try {
+        $c.Open(); $tx = $c.BeginTransaction()
+        $out = New-Object System.Collections.Generic.List[object]
+        foreach ($p in $Parts) { $r = & $p $c $tx; $out.Add($r) }
+        $atCommit = $true
+        $tx.Commit()
+        return ,$out.ToArray()
+    } catch {
+        if ($tx) { try { $tx.Rollback() } catch { Write-Warning "  [sql] transaction rollback failed: $($_.Exception.Message)" } }
+        if ($atCommit) { $_.Exception.Data['PimCommitUnknown'] = $true }
+        throw
+    } finally { if ($c) { $c.Close(); $c.Dispose() } }
 }
 
 # --- STOP MANAGING (STOP-MANAGING-1): the lines leave our lists, the access stays at Microsoft ------------------------
@@ -3650,7 +3837,7 @@ WHEN NOT MATCHED THEN INSERT (Entity, [Key], DataJson, UpdatedUtc) VALUES (@e, @
 # The file is only an INITIAL SEED; ongoing management is in pim.Settings.
 function Get-PimSqlSetting {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Name)
-    $j = Invoke-PimSqlScalar -ConnectionString $ConnectionString -Sql "SELECT ValueJson FROM pim.Settings WHERE Name=@n" -Parameters @{ n = $Name }
+    $j = Invoke-PimSqlScalar -ConnectionString $ConnectionString -Sql "SELECT ValueJson FROM $(Get-PimSqlSettingSource -ConnectionString $ConnectionString -Name $Name) WHERE Name=@n" -Parameters @{ n = $Name }
     if ($null -eq $j -or "$j".Trim() -eq '') { return $null }
     try { return ($j | ConvertFrom-Json) } catch { return "$j" }
 }
@@ -3664,7 +3851,7 @@ function Get-PimSqlSettingAudit {
       Definitions and assignments have their row in the commit journal (same transaction), Manager access in its signed procedure,
       a queued change in the queue row itself. Returns { sql; parameters } or $null.
     #>
-    param([Parameter(Mandatory)][string]$Name)
+    param([Parameter(Mandatory)][string]$Name, [ValidateSet('ok', 'unknown')][string]$Result = 'ok')
     $ca = $global:PIM_ChangeActor
     if ($ca -isnot [hashtable] -or $ca.busy) { return $null }
     if (-not $ca.who) {
@@ -3672,9 +3859,10 @@ function Get-PimSqlSettingAudit {
         try { $ca.who = & $ca.resolve } catch { $ca.who = $null } finally { $ca.busy = $false }
         if (-not $ca.who -or -not "$($ca.who.actor)".Trim()) { $ca.who = @{ actor = 'unknown'; source = 'not resolved' } }
     }
+    $aft = [ordered]@{ setting = $Name; route = "$($ca.route)" }; if ($Result -ne 'ok') { $aft['note'] = 'written, not read back yet' }
     return @{
-        sql = "INSERT INTO pim.AuditEvents (RunId, Actor, ActorSource, Action, Target, AfterJson, Result) VALUES (@aRun, @aWho, @aSrc, N'settings.write', @aTgt, @aAft, N'ok');"
-        parameters = @{ aRun = "$($ca.runId)"; aWho = "$($ca.who.actor)"; aSrc = "$($ca.who.source)"; aTgt = "setting:$Name"; aAft = (ConvertTo-Json -Compress -InputObject ([ordered]@{ setting = $Name; route = "$($ca.route)" })) }
+        sql = "INSERT INTO pim.AuditEvents (RunId, Actor, ActorSource, Action, Target, AfterJson, Result) VALUES (@aRun, @aWho, @aSrc, N'settings.write', @aTgt, @aAft, N'$Result');"
+        parameters = @{ aRun = "$($ca.runId)"; aWho = "$($ca.who.actor)"; aSrc = "$($ca.who.source)"; aTgt = "setting:$Name"; aAft = (ConvertTo-Json -Compress -InputObject $aft) }
     }
 }
 
@@ -3685,9 +3873,12 @@ function Set-PimSqlSetting {
           # value that must be a JSON ARRAY (pim.Settings['BreakGlassAccounts']) needs the exact text.
           [string]$ValueJson,
           # the statement and its parameters instead of the write (Set-PimSqlSettingsTogether runs several in one transaction)
-          [switch]$AsStatement)
+          [switch]$AsStatement,
+          # the outcome of its line in the audit log; 'unknown' for a setting that goes with a save that is read back afterwards (the line says so)
+          [ValidateSet('ok', 'unknown')][string]$AuditResult = 'ok')
     $json = if ($PSBoundParameters.ContainsKey('ValueJson')) { $ValueJson }
             elseif ($null -ne $Value) { $Value | ConvertTo-Json -Depth 12 -Compress } else { $null }
+    if (-not $AsStatement -and (Test-PimSqlWorkerProcess) -and (Invoke-PimWorkerSettingWrite -ConnectionString $ConnectionString -Name $Name -ValueJson $json).done) { return }
     # 🔴 §70.8 (2026-09-13) -- WRITE ONLY WHAT CHANGED. Every save rewrote the whole value, changed or not.
     # On internal's Basic database the transaction log write rate is capped, and this MERGE averaged 5.9 s
     # (max 8 s, 396 runs in ~12 h; LOG_RATE_GOVERNOR the top wait at 2,152 s) -- mostly JobRunHistory
@@ -3704,7 +3895,7 @@ WHEN MATCHED AND (   (t.ValueJson IS NULL AND s.V IS NOT NULL)
 WHEN NOT MATCHED THEN INSERT (Name, ValueJson, UpdatedUtc) VALUES (@n, @v, SYSUTCDATETIME());
 "@
     $setPar = @{ n = $Name; v = $json }
-    $aud = Get-PimSqlSettingAudit -Name $Name
+    $aud = Get-PimSqlSettingAudit -Name $Name -Result $AuditResult
     if ($aud) {
         # an unchanged save leaves no row; XACT_ABORT: any error undoes both
         $setSql = "SET XACT_ABORT ON;`nBEGIN TRANSACTION;`n$setSql`nIF @@ROWCOUNT > 0 $($aud.sql)`nCOMMIT TRANSACTION;"
@@ -3784,6 +3975,11 @@ INSERT INTO pim.AuditEvents ($cols)
 VALUES ($vals);
 "@
     if ($AsStatement) { return @{ sql = $sql; parameters = $p } }
+    if ((Test-PimSqlWorkerProcess) -and (Get-PimWorkerStoreWay -ConnectionString $ConnectionString) -ne 'old') {
+        # the worker's line: the time is the database's own, and where it came from begins with the worker's mark
+        $p.Remove('ts')
+        $sql = 'EXEC pim.usp_WorkerAuditAdd @Actor = @actor, @Action = @action, @Target = @target, @ActorSource = @asrc, @RunId = @run, @CorrelationId = @corr, @BeforeJson = @before, @AfterJson = @after, @Result = @result, @WhatIf = @whatif;'
+    }
     [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql $sql -Parameters $p)
 }
 
@@ -3900,22 +4096,35 @@ function Get-PimSqlSettingRaw {
     # The value EXACTLY as stored, unparsed. CAS compares bytes, so it must not round-trip
     # through ConvertFrom-Json/ConvertTo-Json -- that can change formatting and break the compare.
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Name)
-    $j = Invoke-PimSqlScalar -ConnectionString $ConnectionString -Sql "SELECT ValueJson FROM pim.Settings WHERE Name=@n" -Parameters @{ n = $Name }
+    $j = Invoke-PimSqlScalar -ConnectionString $ConnectionString -Sql "SELECT ValueJson FROM $(Get-PimSqlSettingSource -ConnectionString $ConnectionString -Name $Name) WHERE Name=@n" -Parameters @{ n = $Name }
     if ($null -eq $j -or $j -is [DBNull]) { return $null }
     return "$j"
 }
 
 function Get-PimSqlRecordInsert {
     <# RECORD-FIRST-1. PURE. The audit row -Record (@{ actor; actorSource; runId; action; target; before; after; result }) as a statement
-       for the transaction that makes the change itself: no row = no change. Returns @{ sql; parameters }. #>
+       for the transaction that makes the change itself: no row = no change. Returns @{ sql; parameters }.
+       -Record.also = @{ sql; parameters }: one more statement of the same change, in the same transaction (EMERGENCY-UNNAMED-1). #>
     param([Parameter(Mandatory)][hashtable]$Record)
     $fit = { param($v, $n) $v = "$v"; if ($v.Length -gt $n) { $v.Substring(0, $n - 3) + '...' } else { $v } }   # the columns' sizes, as Write-PimSqlAuditEvent
     $js = { param($v) if ($null -eq $v) { [DBNull]::Value } else { ConvertTo-Json -InputObject $v -Depth 8 -Compress } }
-    return @{
+    $out = @{
         sql = 'INSERT INTO pim.AuditEvents (RunId, Actor, ActorSource, Action, Target, BeforeJson, AfterJson, Result) VALUES (@rRun, @rWho, @rSrc, @rAct, @rTgt, @rBef, @rAft, @rRes);'
         parameters = @{ rRun = (& $fit $Record.runId 64); rWho = (& $fit $Record.actor 200); rSrc = (& $fit $Record.actorSource 100); rAct = (& $fit $Record.action 100)
                         rTgt = (& $fit $Record.target 400); rBef = (& $js $Record.before); rAft = (& $js $Record.after); rRes = (& $fit $(if ("$($Record.result)") { $Record.result } else { 'ok' }) 100) }
     }
+    if ($Record.also) { $out.sql = "BEGIN $($out.sql)`n$($Record.also.sql)`nEND"; foreach ($k in $Record.also.parameters.Keys) { $out.parameters[$k] = $Record.also.parameters[$k] } }
+    return $out
+}
+
+function Get-PimSqlTextFingerprint {
+    <# PURE. HYBRID-SYNC-TRAFFIC-1. SHA-256 (hex, capitals) over the text exactly as an nvarchar column stores it: two bytes per character, low byte first.
+       The characters are copied as they are, never through an encoder, which would replace what it does not like. The database's own side of it:
+       CONVERT(char(64), HASHBYTES('SHA2_256', <column>), 2). #>
+    param([Parameter(Mandatory)][string]$Text)
+    $b = [byte[]]::new(2 * $Text.Length)
+    [System.Buffer]::BlockCopy($Text.ToCharArray(), 0, $b, 0, $b.Length)
+    return [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($b))
 }
 
 function Set-PimSqlSettingIfUnchanged {
@@ -3951,6 +4160,12 @@ function Set-PimSqlSettingIfUnchanged {
         [string]$ExpectedValueJson,
         [hashtable]$Record = $null
     )
+    if (-not $Record -and (Test-PimSqlWorkerProcess)) {
+        $wNew = if ([string]::IsNullOrEmpty($NewValueJson)) { $null } else { $NewValueJson }; $wWas = if ([string]::IsNullOrEmpty($ExpectedValueJson)) { $null } else { $ExpectedValueJson }
+        $wPrint = if ($Name -eq 'JobRunHistory' -and $null -ne $wWas) { Get-PimSqlTextFingerprint -Text $wWas } else { $null }   # HYBRID-SYNC-TRAFFIC-1: the long history is not sent back
+        $w = Invoke-PimWorkerSettingWrite -ConnectionString $ConnectionString -Name $Name -ValueJson $wNew -OnlyIfUnchanged -Was $(if ($wPrint) { $null } else { $wWas }) -WasPrint $wPrint
+        if ($w.done) { return [int]$w.written }
+    }
     $sql = @"
 SET NOCOUNT ON;
 DECLARE @affected INT = 0;
@@ -3975,6 +4190,10 @@ BEGIN
 END
 SELECT @affected;
 "@
+    # HYBRID-SYNC-TRAFFIC-1: the run history is more than a megabyte and is written at every run. Its old text is not sent back: the database
+    # compares the fingerprint of what it holds, in the same statement and under the same lock. Every other setting is compared as before.
+    $byPrint = ($Name -eq 'JobRunHistory' -and -not [string]::IsNullOrEmpty($ExpectedValueJson))
+    if ($byPrint) { $sql = $sql.Replace('ValueJson=@e', "CONVERT(char(64), HASHBYTES('SHA2_256', ValueJson), 2)=@e") }
     $aud = Get-PimSqlSettingAudit -Name $Name
     if ($Record) {
         $rec = Get-PimSqlRecordInsert -Record $Record
@@ -3992,6 +4211,7 @@ SELECT @affected;
             v = $(if ([string]::IsNullOrEmpty($NewValueJson))      { [DBNull]::Value } else { $NewValueJson })
             e = $(if ([string]::IsNullOrEmpty($ExpectedValueJson)) { [DBNull]::Value } else { $ExpectedValueJson })
         }
+        if ($byPrint) { $casPar.e = Get-PimSqlTextFingerprint -Text $ExpectedValueJson }
         if ($aud) { foreach ($k in $aud.parameters.Keys) { $casPar[$k] = $aud.parameters[$k] } }
         $r = Invoke-PimSqlScalar -ConnectionString $ConnectionString -Sql $sql -Parameters $casPar
         if ($null -eq $r -or $r -is [DBNull]) { return 0 }
@@ -4023,12 +4243,26 @@ function Edit-PimSqlSetting {
     throw "the setting '$Name' was changed by others all the time, so this change was not saved"
 }
 
+function Get-PimSettingRecordPatterns {
+    <# PURE. LITERAL. HYBRID-SYNC-TRAFFIC-1. The records in pim.Settings (LIKE patterns) that are no settings: the product writes them itself, they grow, and
+       whoever needs one reads that one from the database. Nothing takes them from the loaded settings ($global:PIM_NamingConventions); the test
+       R9-WorkerReadsLess looks for that in the code. Never add a name that somebody can set. #>
+    return @('JobRunHistory', 'JobRunOutput:%', 'PolicyLiveValues%', 'HybridAdSyncMemory.%', 'CommitOutcomes', 'PendingChanges', 'EngineItemFailures', 'AlertFeed', 'RfaRequests', 'AccessReviewCampaigns',
+             'GroupPolicyIdMap', 'AccessEndsKnown', 'LogRepeatSeen')
+}
+
 function Get-PimAllSqlSettings {
     # All settings as a hashtable Name -> value (JSON-parsed). For loading over the
     # file seed into $global:PIM_NamingConventions at boot.
-    param([Parameter(Mandatory)][string]$ConnectionString)
+    # -Except: LIKE patterns of names that stay in the database (Get-PimSettingRecordPatterns).
+    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$Except = @())
     $out = @{}
-    foreach ($r in @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql "SELECT Name, ValueJson FROM pim.Settings")) {
+    # a worker that may read the table takes them all; else what its view gives
+    $from = if ((Test-PimSqlWorkerProcess) -and (Get-PimWorkerStoreWay -ConnectionString $ConnectionString) -eq 'exact') { 'pim.vw_WorkerSettings' } else { 'pim.Settings' }
+    $sql = "SELECT Name, ValueJson FROM $from"; $par = @{}
+    foreach ($x in @($Except | Where-Object { "$_".Trim() })) { $sql += "$(if ($par.Count) { ' AND' } else { ' WHERE' }) Name NOT LIKE @x$($par.Count)"; $par["x$($par.Count)"] = "$x" }
+    $more = @{}; if ($par.Count) { $more.Parameters = $par }
+    foreach ($r in @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql $sql @more)) {
         $v = if ("$($r.ValueJson)".Trim()) { try { $r.ValueJson | ConvertFrom-Json } catch { "$($r.ValueJson)" } } else { $null }
         $out["$($r.Name)"] = $v
     }
@@ -4111,7 +4345,9 @@ function Import-PimSettingsFromStore {
         if ("$($__ik.line)") { Write-Host "  [settings] $($__ik.line)" -ForegroundColor $(if ($__ik.state -eq 'copied') { 'DarkGray' } else { 'Yellow' }) }
     }
     $loaded = $null
-    try { $loaded = Get-PimAllSqlSettings -ConnectionString $cs } catch { Write-Warning "  [settings] hydrate from store failed (leaving current settings unchanged): $($_.Exception.Message)"; return -1 }
+    # HYBRID-SYNC-TRAFFIC-1: a worker outside Azure starts every few minutes and pays for each megabyte: it leaves the large records in the database.
+    $leave = @{}; if ("$env:PIM_SCHED_INSTANCE".Trim()) { $leave.Except = Get-PimSettingRecordPatterns }
+    try { $loaded = Get-PimAllSqlSettings -ConnectionString $cs @leave } catch { Write-Warning "  [settings] hydrate from store failed (leaving current settings unchanged): $($_.Exception.Message)"; return -1 }
     if ($null -eq $loaded) { return -1 }
     $global:PIM_SettingsReadState = 'ok'
     # DATA-PIM-011: mails that were not sent while the settings could not be read -> the waiting warning to Invardia goes out now
@@ -4178,6 +4414,8 @@ function Import-PimSettingsFromStore {
 
 # DATA-IN-SQL-1 (DATA-PIM-003 / 004): the governed settings (pim.Setting) ride with the store, so every loader has them.
 if (-not (Get-Command Get-PimGovernedSettingState -ErrorAction SilentlyContinue)) { $__govSet = Join-Path $PSScriptRoot 'PIM-GovernedSettings.ps1'; if (Test-Path -LiteralPath $__govSet) { . $__govSet } }
+# WORKER-OWN-LIST-1: the server worker's own view and procedures ride with the store too.
+if (-not (Get-Command Get-PimWorkerStoreWay -ErrorAction SilentlyContinue)) { $__wrkSto = Join-Path $PSScriptRoot 'PIM-WorkerStore.ps1'; if (Test-Path -LiteralPath $__wrkSto) { . $__wrkSto } }
 # AUDIT-1.3: the append-only guard + the retention job ride with the store, so every loader of the store has them.
 $__auditRet = Join-Path $PSScriptRoot 'PIM-AuditRetention.ps1'
 if (Test-Path -LiteralPath $__auditRet) { . $__auditRet }

@@ -16,6 +16,9 @@
     * key    -- the entity's natural row key, as the page derives it (pendingRowKey). ONE change per key: that is the lock.
     * row    -- the row as it will be stored (add / modify). before -- the stored row it replaces (modify / remove).
     * by     -- the Manager identity that staged it. atUtc -- when it was first staged.
+    * fields -- (modify) the columns the person changed. KEEP-NEWER-1: only these are ever written; row and before stay whole
+                because the scope and sensitivity checks read them. No fields = staged by a version before this one: what was
+                changed is then worked out from before and row, and the page asks when that cannot be known.
 
   THE LOCK
     A page submits its WHOLE change set for an entity, against the entity version it last saw (a stale version is
@@ -172,6 +175,102 @@ function Get-PimSharedPendingChangedColumns {
     return @($out.ToArray())
 }
 
+# ---- KEEP-NEWER-1: A NEWER CHANGE IS NEVER OVERWRITTEN BY AN OLDER ONE -----------------------------------------------
+# The one place where a changed line meets the line as it is stored now. The commit of a list, the commit through the
+# assistant and the departments page all come here: the fields a person changed are written, a field that somebody else
+# changed meanwhile is a conflict, and every other field stays as it is stored.
+function ConvertTo-PimFieldText {
+    <# PURE. One comparable text per value. A moment is the same moment as a date and as text (JSON reading makes dates of ISO text). #>
+    param([AllowNull()][object]$Value)
+    $t = "$(ConvertTo-PimSharedPendingText $Value)".Trim()
+    if ($t -match '^(true|false)$') { return $t.ToLowerInvariant() }
+    if ($t -match '^\d{4}-\d\d-\d\dT\d\d:\d\d') {
+        $d = [datetime]::MinValue
+        if ([datetime]::TryParse($t, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$d)) {
+            if ($d.Kind -ne [DateTimeKind]::Unspecified) { $d = $d.ToUniversalTime() }
+            return $d.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+        }
+    }
+    return $t
+}
+
+function ConvertTo-PimFieldMap {
+    # a line as a case-insensitive map with its values as they are
+    param([AllowNull()][object]$Row)
+    $m = @{}
+    if ($null -eq $Row) { return $m }
+    if ($Row -is [System.Collections.IDictionary]) { foreach ($k in $Row.Keys) { $m["$k"] = $Row[$k] } }
+    else { foreach ($p in $Row.PSObject.Properties) { $m[$p.Name] = $p.Value } }
+    return $m
+}
+
+function Merge-PimChangedFields {
+    <#
+      PURE. -Stored: the line as it is now. -Before: the line as the person had read it. -Row: the line with the change.
+      -Fields: the columns the person changed. Returns { row; conflicts[] { field; was; yours; now } } -- row is the stored
+      line with only those fields changed; a field whose stored value is neither what was read nor what is asked for is a
+      conflict and keeps its stored value.
+    #>
+    param([Parameter(Mandatory)][object]$Stored, [AllowNull()][object]$Before, [AllowNull()][object]$Row, [AllowEmptyCollection()][string[]]$Fields = @())
+    $out = [ordered]@{}; $nameOf = @{}
+    if ($Stored -is [System.Collections.IDictionary]) { foreach ($k in $Stored.Keys) { $out["$k"] = $Stored[$k]; $nameOf["$k"] = "$k" } }
+    else { foreach ($p in $Stored.PSObject.Properties) { $out[$p.Name] = $p.Value; $nameOf[$p.Name] = $p.Name } }
+    $b = ConvertTo-PimFieldMap $Before; $r = ConvertTo-PimFieldMap $Row
+    $conflicts = New-Object System.Collections.Generic.List[object]
+    foreach ($f in @($Fields)) {
+        $n = if ($nameOf.ContainsKey($f)) { $nameOf[$f] } else { $f }
+        $now = if ($nameOf.ContainsKey($f)) { $out[$n] } else { $null }
+        $nowT = ConvertTo-PimFieldText $now; $yoursT = ConvertTo-PimFieldText $r[$f]
+        if ($nowT -ceq $yoursT) { continue }
+        if ($nowT -cne (ConvertTo-PimFieldText $b[$f])) { $conflicts.Add([ordered]@{ field = $f; was = "$(ConvertTo-PimSharedPendingText $b[$f])"; yours = "$(ConvertTo-PimSharedPendingText $r[$f])"; now = "$(ConvertTo-PimSharedPendingText $now)" }); continue }
+        $out[$n] = $(if ($null -eq $r[$f]) { '' } else { $r[$f] })
+    }
+    [pscustomobject]@{ row = [pscustomobject]$out; conflicts = @($conflicts.ToArray()) }
+}
+
+function Get-PimCommitNewerChanges {
+    <#
+      PURE. The fields of a commit that would put an OLDER value over a newer one: @( { key; field; was; yours; now } ), empty
+      = none. -Stored: the lines now. -Submitted: the lines as they came in.
+        -Changed (the page sends it): one { key; fields[]; was{} } per changed line. A field may only be written when it is
+         named there and its stored value is still what the person had read.
+        without -Changed (a page from before the update, a program): the prepared changes (-Staged) tell. A field that comes
+         in with the older value of the prepared change was not changed by the person.
+      A line whose key is empty or used twice can't be matched and is left to the check of the whole list (baseRowsHash).
+      -WholeListChecked: that check was made and passed; then only the lines somebody changed are looked at.
+    #>
+    param([Parameter(Mandatory)][string]$Base, [AllowEmptyCollection()][object[]]$Stored = @(), [AllowEmptyCollection()][object[]]$Submitted = @(),
+          [AllowNull()][object]$Changed = $null, [switch]$FromThePage, [AllowEmptyCollection()][object[]]$Staged = @(), [switch]$WholeListChecked)
+    $named = @{}
+    if ($FromThePage) { foreach ($c in @($Changed)) { if ($null -ne $c) { $k = "$(Get-PimSharedPendingField $c 'key')".Trim().ToLowerInvariant(); if ($k) { $named[$k] = $c } } } }
+    else { foreach ($c in @($Staged)) { $n = ConvertTo-PimSharedPendingChange $c; if ($n -and $n.op -eq 'modify' -and $null -ne $n.before) { $named[$n.key] = $n } } }
+    $onlyNamed = [bool]($WholeListChecked -or -not $FromThePage)
+    if ($onlyNamed -and -not $named.Count) { return @() }
+    $was = (New-PimSharedPendingRowIndex -Base $Base -Rows $Stored).byKey; $new = (New-PimSharedPendingRowIndex -Base $Base -Rows $Submitted).byKey
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($k in @($new.Keys)) {
+        if ($onlyNamed -and -not $named.ContainsKey($k)) { continue }
+        if ($new[$k].Count -ne 1 -or -not $was.ContainsKey($k) -or $was[$k].Count -ne 1) { continue }
+        $s = ConvertTo-PimFieldMap $was[$k][0]; $n = ConvertTo-PimFieldMap $new[$k][0]
+        $c = $named[$k]; $fields = @{}; $read = @{}; $prep = @{}
+        if ($c) {
+            if ($FromThePage) { foreach ($f in @(Get-PimSharedPendingField $c 'fields')) { if ("$f".Trim()) { $fields["$f"] = $true } }; $read = ConvertTo-PimFieldMap (Get-PimSharedPendingField $c 'was') }
+            else { foreach ($f in @(Get-PimSharedPendingChangedColumns $c)) { $fields["$f"] = $true }; $read = ConvertTo-PimFieldMap $c.before; $prep = ConvertTo-PimFieldMap $c.row }
+        }
+        foreach ($f in @(@($s.Keys) + @($n.Keys | Where-Object { -not $s.ContainsKey($_) }))) {
+            if ("$($s[$f])" -ceq "$($n[$f])") { continue }
+            $now = ConvertTo-PimFieldText $s[$f]; $yours = ConvertTo-PimFieldText $n[$f]
+            if ($now -ceq $yours) { continue }
+            $old = ConvertTo-PimFieldText $read[$f]
+            $bad = if ($FromThePage) { -not $fields.ContainsKey($f) -or $old -cne $now }
+                   elseif ($fields.ContainsKey($f)) { $yours -ceq (ConvertTo-PimFieldText $prep[$f]) -and $old -cne $now }
+                   else { $yours -ceq $old }
+            if ($bad) { $out.Add([ordered]@{ key = $k; field = "$f"; was = "$(ConvertTo-PimSharedPendingText $read[$f])"; yours = "$(ConvertTo-PimSharedPendingText $n[$f])"; now = "$(ConvertTo-PimSharedPendingText $s[$f])" }) }
+        }
+    }
+    return @($out.ToArray())
+}
+
 function Get-PimSharedPendingChangeSig {
     # The CONTENT of a change (op + row + before), so "the same change echoed back" can be told from "a different change
     # to the same row". Owner and time are deliberately not part of it.
@@ -215,6 +314,19 @@ function ConvertTo-PimSharedPendingChange {
     # of the change's content (Get-PimSharedPendingChangeSig): an echo without it is still the same change.
     $sk = "$(Get-PimSharedPendingField $Change 'sourceKey')".Trim()
     if ($sk -and $sk.Length -le 400 -and $sk -match '^(coverage|drift):') { $o['sourceKey'] = $sk }
+    # KEEP-NEWER-1: the columns the person changed ('*' = every column that differs from before). A column that is not named was
+    # not changed: it carries the value of before, so an older value never travels along.
+    $f = Get-PimSharedPendingField $Change 'fields'
+    if ($op -eq 'modify' -and $null -ne $f -and $null -ne $o.before) {
+        $nm = @{}; foreach ($x in @($f)) { if ("$x".Trim()) { $nm["$x".Trim()] = $true } }
+        if (-not $nm.ContainsKey('*')) {
+            $bf = ConvertTo-PimFieldMap $o.before
+            foreach ($c in @($o.row.Keys)) { if (-not $nm.ContainsKey($c)) { if ($bf.ContainsKey($c)) { $o.row[$c] = "$($bf[$c])" } else { [void]$o.row.Remove($c) } } }
+            $rw = ConvertTo-PimFieldMap $o.row
+            foreach ($c in @($o.before.Keys)) { if (-not $nm.ContainsKey($c) -and -not $rw.ContainsKey($c)) { $o.row[$c] = "$($o.before[$c])" } }
+        }
+        $o['fields'] = @(Get-PimSharedPendingChangedColumns $o)
+    }
     # STOP-MANAGING-1: this line is taken out by "Stop managing" -- the access stays. Whoever commits it, it is not a removal.
     if ($op -eq 'remove' -and (Get-PimSharedPendingField $Change 'stopManaging') -eq $true) { $o['stopManaging'] = $true }
     return $o
@@ -259,9 +371,19 @@ function Merge-PimSharedPendingChanges {
         if ($cur.Contains($k)) {
             $c = $cur[$k]
             $mine = ("$($c.by)".Trim().ToLowerInvariant() -eq $me)
+            # KEEP-NEWER-1: a page from before the update builds a change anew on the lines as they are now and keeps the older
+            # value of every other field. What this change had read before is kept, so such a field does not become a change.
+            if ($c.op -eq 'modify' -and $s.op -eq 'modify' -and -not $s.Contains('fields') -and $null -ne $c.before -and $null -ne $s.before) {
+                $cb = ConvertTo-PimFieldMap $c.before; $cr = ConvertTo-PimFieldMap $c.row; $sr = ConvertTo-PimFieldMap $s.row
+                foreach ($x in @($s.before.Keys)) {
+                    if ($cb.ContainsKey($x) -and "$($cb[$x])".Trim() -ceq "$($cr[$x])".Trim() -and "$($sr[$x])".Trim() -ceq "$($cb[$x])".Trim()) { $s.before[$x] = "$($cb[$x])" }
+                }
+            }
             $same = ((Get-PimSharedPendingChangeSig $c) -ceq (Get-PimSharedPendingChangeSig $s))
             # STOP-MANAGING-1: the same line taken out, but now with (or without) its access staying: that is another change
-            if ($same -and $c.Contains('stopManaging') -eq $s.Contains('stopManaging')) { $out.Add($c); continue }
+            # KEEP-NEWER-1: ... and mine from before the update, now with the fields named, is that change with an answer to it
+            $answered = ($mine -and $s.Contains('fields') -and -not $c.Contains('fields'))
+            if ($same -and -not $answered -and $c.Contains('stopManaging') -eq $s.Contains('stopManaging')) { $out.Add($c); continue }
             if (-not $mine) { $locked.Add([ordered]@{ key = $k; by = "$($c.by)"; atUtc = "$($c.atUtc)"; reason = 'changed' }); continue }
             # TRUST-1 round 6 F2: an edit of a row staged from a finding is still from that finding -- its source key stays
             if (-not $s.Contains('sourceKey') -and $c.Contains('sourceKey')) { $s['sourceKey'] = $c['sourceKey'] }
@@ -331,7 +453,13 @@ function Test-PimSharedPendingSatisfied {
         foreach ($r in $cands) { if (Test-PimSharedPendingRowMatch -Wanted $c.before -Stored $r) { return $false } }
         return $true
     }
-    foreach ($r in $cands) { if (Test-PimSharedPendingRowMatch -Wanted $c.row -Stored $r -Exact $exact) { return $true } }
+    $want = $c.row
+    if ($c.op -eq 'modify' -and $byKey -and $null -ne $c.before) {
+        # KEEP-NEWER-1: only the fields the person changed count; what somebody else changed in the same line does not
+        if (-not $exact.Count) { return $true }
+        $want = [ordered]@{}; $wr = ConvertTo-PimFieldMap $c.row; foreach ($x in $exact) { $want[$x] = "$($wr[$x])" }
+    }
+    foreach ($r in $cands) { if (Test-PimSharedPendingRowMatch -Wanted $want -Stored $r -Exact $exact) { return $true } }
     # 2.4.454: a modify that sets Action=Remove is a ONE-TIME instruction -- once carried out, the engine deletes the row
     # (Complete-PimRemoveRows). A committed-and-applied removal then has no row left to match, and the change would hold
     # its row locked forever when no reconcile ran between the commit and the engine (found by the §78 live case).

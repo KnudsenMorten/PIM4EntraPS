@@ -124,6 +124,16 @@ function Test-PimApprovalApproverAllowed {
             }
         }
         $second = $true; try { $second = [bool](Test-PimManagerRequestSecondPerson -Action "$($Request.action)") } catch { $second = $true }
+        # WAIT-WHOLE-SAVE-1: a whole save that waits names every administrator it switches off: permission over EACH of them
+        if ($Request.detail -and "$($Request.detail.kind)" -ceq 'whole-save') {
+            $names = @(@($Request.detail.admins) | Where-Object { "$_".Trim() })
+            if (-not $names.Count) { return [pscustomobject]@{ allowed = $false; governed = $true; code = 'target-unknown'; reason = 'This waiting save does not say whom it concerns -- not approved.'; status = 403 } }
+            foreach ($n in $names) {
+                $v = Test-PimApprovalApproverDecision -Request ([pscustomobject]@{ action = "$($Request.action)"; requestor = "$($Request.requestor)"; target = "$n"; detail = $null }) -Caller $caller -Admins $admins -SecondPerson $second
+                if (-not $v.allowed) { return $v }
+            }
+            return $v
+        }
         return (Test-PimApprovalApproverDecision -Request $Request -Caller $caller -Admins $admins -RevokeVerdict $rv -SecondPerson $second)
     } catch {
         return [pscustomobject]@{ allowed = $false; governed = $true; code = 'check-failed'; reason = "Who may approve this could not be decided ($($_.Exception.Message)) -- nothing was approved."; status = 503 }

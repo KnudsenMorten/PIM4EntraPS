@@ -31,6 +31,7 @@ $script:PimSettingsNeverCopy = @(
     'PortalAdmins',
     'EmergencyOverride',        # break-glass state
     'EmergencyHistoryCheck',    # when the engine last looked for groups an earlier emergency left open
+    'EmergencyListLooked', 'EmergencyUnnamedGuard', 'EmergencyListUnknownSince', 'StandingGlobalAdmins',   # EMERGENCY-UNNAMED-1: what is on record about the emergency list in THIS database, what waits here, and who is Global Administrator here
     'EmergencyPassphrase',
     'DownlinkTrust',            # which master signing keys this tenant trusts
     'BaselineTrustedKeys',
@@ -40,12 +41,15 @@ $script:PimSettingsNeverCopy = @(
     'EnvironmentName',          # this environment's own display name (operator 2026-10-04) -- names THIS one
     'DemoMode', 'DemoGuestGroup', # s98: who may act here (a live demo); carried elsewhere it would cap that tenant's people
     'SignedRequests', 'SignedRequestStats', 'SignedRequestJudged', 'SupportChangeHeld', 'SignedProofAlertState', 'SignedRequestsRecorded', 'SignedRequestsTrail', 'SignedRequestsTrailIndex',   # ENFORCE-SAFE-WAY-1 (3.1.97): THIS environment's own observe days and mode; set through PIM Manager only
-    'AdminDeletePins', 'AdminAccountKnown',   # which account belongs to a name there says nothing here; review 1 fixes 2026-10-13 (decision 54): another environment's pinned account deletes are never this one's
-    'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'LeaverHoldMail', 'LeaverOpen', 'AlertReceipts', 'SharedPeopleNotGiven', 'SharedPackageRefused', 'AdminTapHeld', 'PassReceivers', 'SupportProposalMailState', 'GuardLimits', 'HybridAdCleanupApproval', 'HybridAdServerAutoGroupsApproval', 'AdServerAutoGroups', 'AdServerAutoGroupsWaiting', 'AdServerAutoGroupsProgress', 'AdCleanupResult', 'AdCleanupLocalAdmin',   # PIM 100.119 B1: who approved what HERE, and this tenant's guard limits (set by its SuperAdmin, audited)
+    'AdminDeletePins', 'AdminAccountKnown', 'AdminAccountKnownAd', 'EmergencyAccountsForWorker', 'GuardHoldsWorker', 'GuardReleasesUsed', 'DatabaseLook', 'ServerGroupsWritten',   # which account belongs to a name there says nothing here; review 1 fixes 2026-10-13 (decision 54): another environment's pinned account deletes are never this one's
+    'OwnerIdentities', 'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'LeaverHoldMail', 'LeaverOpen', 'AlertReceipts', 'SharedPeopleNotGiven', 'SharedPackageRefused', 'AdminTapHeld', 'PassReceivers', 'OwnerOtherAccount', 'OwnerAccountGone', 'SupportProposalMailState', 'SupportGroupReport', 'GuardLimits', 'HybridAdCleanupApproval', 'HybridAdServerAutoGroupsApproval', 'AdServerAutoGroups', 'AdServerAutoGroupsWaiting', 'AdServerAutoGroupsProgress', 'AdCleanupResult', 'AdCleanupLocalAdmin',   # PIM 100.119 B1: who approved what HERE, and this tenant's guard limits (set by its SuperAdmin, audited)
     'SecretHandoverPublicKey', 'SecretHandoverPending', 'SecretHandoverResult',   # the sealed hand-over: THIS installation's key, its sealed copy and its result (another installation refuses them anyway)
     'RelaySecretNameMove',      # SECRETS-WRITE 3.1.89: THIS installation's one-time move of a custom-named relay secret (names its own vault's secret)
     'SecurityReleaseTaken',     # UPDATE-1.6 (g) (3.1.102): which versions THIS installation took as security releases
     'UpdateSwitchMarks',        # UPDATES-SWITCH-SECURITY-1 (3.1.97): which PERSON set the updates switches HERE (a mark never travels)
+    'SecondPersonApproval', 'SecondPersonApprovalChange', 'ApprovalSelfApprove', # SECOND-PERSON-OPTIONAL-1: whether a second person must approve is decided HERE
+    'GuardReleaseSecondPerson', # GUARD-CHANGE-SECOND-1: a copy must not switch the second person off past the second SuperAdmin HERE
+    'GuardLeaverFirstTime',     # LEAVER-FIRST-TIME-AUTO-1: whether accounts go off without a yes is decided HERE, on Guards
     'ReconcileRemovalMode', 'EnableAutomaticOffboarding'   # REVIEW FIXES 2026-10-13: this environment's own protection switches -- set on ITS Settings page (confirmation + the count shown), never carried in from another environment
 )
 

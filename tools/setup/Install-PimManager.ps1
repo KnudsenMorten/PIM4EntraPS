@@ -130,7 +130,7 @@
       - grant the Manager's managed identity (verified and repaired by the end-of-install check) (Azure RBAC): Reader @ the PIM resource group only -- The System Documentation reads the installation's own architecture (apps, jobs, registry, SQL, Key Vault, network). Undo: Remove the role assignment (the System Documentation then shows the architecture as not readable).
       - create group grp-pim-sql-admins (role-assignable) as the SQL server's Entra admin; you (the person installing) are added as a member (Entra ID) -- The store steps connect to Azure SQL as you; the group is the one admin of the store. Undo: Remove yourself from the group; set another admin and delete it.
       - grant database users (CREATE USER from each identity's application id) (Azure SQL): one least-privilege role per component: pim_web (the Manager), pim_engine (the engine job), pim_updater + db_ddladmin (the updater) -- no db_datareader / db_datawriter @ the PIM database -- Each container reads and writes only what its job needs; only the updater applies the schema. Undo: DROP USER [<name>].
-      - create the least-privilege access model: a signed access procedure (pim.usp_ApplyAccess) with an in-database certificate (expires 2099, private key removed) and the component roles (Azure SQL): the updater may only EXECUTE the procedure @ the PIM database -- Every later update applies its grants through the procedure alone -- nothing routine needs a SQL administrator again. Undo: none needed (it holds no secret and grants only the component roles).
+      - create the least-privilege access model: a signed access procedure (pimaccess.usp_ApplyAccess) with an in-database certificate (expires 2099, private key removed) and the component roles (Azure SQL): the updater may only EXECUTE the procedure @ the PIM database -- Every later update applies its grants through the procedure alone -- nothing routine needs a SQL administrator again. Undo: none needed (it holds no secret and grants only the component roles).
       - remove the signed-in installer's membership of the SQL admin group (Microsoft Entra ID): group membership @ the SQL admin group -- The installer is a SQL administrator only for the length of the install; PIM Manager never makes the Invardia Support app a member, also not during an install that you let the Support app run. Undo: a Privileged Role Administrator adds a member again (Microsoft Entra admin center).
       - create the Manager's sign-in app registration with delegated sign-in consent, assignment required; the portal users from the answers assigned (appRoleAssignedTo), or a members-only group (Entra ID) -- Only the people you named sign in to the Manager. Undo: Delete the app registration and the group.
       - update pim.Settings: ManagerAccess (the superAdmins, or you), feature gates, alert recipients; for a Trial or Pro installation also InstallEdition (the edition it was installed as) (Azure SQL) -- A new installation has an administrator and working alerts from the start; a Trial or Pro installation asks Invardia for its licence by itself. Undo: Change them in the Manager's Settings.
@@ -1193,18 +1193,20 @@ else {
     # job (Invoke-PimSupportSqlAccessJob.ps1, a one-time job) -- never as a member of the SQL admin group
     if (-not $GrantSupport) {
         $GrantSupport = { param([hashtable]$A)
-            $global:LASTEXITCODE = 0
+            $global:LASTEXITCODE = 0; $global:PIM_SupportAccessKept = ''
             if ($A['ViaDatabaseJob']) {
                 & (Join-Path $here 'Invoke-PimSupportSqlAccessJob.ps1') -TenantId $A.TenantId -SubscriptionId $A.SubscriptionId -ResourceGroup $A.ResourceGroup -SupportAppId $A.AppId `
                     -InstallSupportAccess -ConsentLevel $(if ("$($A.Level)" -eq 'setup') { 'setup' } else { 'troubleshoot' }) | Out-Host
-            } else { & (Join-Path $here 'Grant-PimSupportAccess.ps1') @A | Out-Host }
-            @{ ok = (-not $LASTEXITCODE) } }
+            } else { & (Join-Path $here 'Grant-PimSupportAccess.ps1') @A -KeepWithdrawal | Out-Host }   # a withdrawal by the customer stays
+            @{ ok = (-not $LASTEXITCODE); kept = "$($global:PIM_SupportAccessKept)" } }
     }
     $grA = @{ AppId = $cfg.supportAppId; Level = $cfg.supportAccess; TenantId = $cfg.tenantId; SubscriptionId = $cfg.subscriptionId; ResourceGroup = $names.resourceGroup; SqlServer = $names.sqlFqdn }
     if ($supSession) { $grA['ViaDatabaseJob'] = $true }
     $gr = $null
     try { $gr = & $GrantSupport $grA } catch { $gr = $null }
-    if ($gr -and $gr.ok) { Emit 'support-app-access' 'ok' "the Invardia Support app has '$($cfg.supportAccess)' access: its own read-only database user$(if ("$($cfg.supportAccess)" -eq 'setup') { ', and admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active)' }). It is not a member of the SQL admin group and not a database owner. You end it by switching the Invardia Support app off in Microsoft Entra ID"; Mark 'support-app-access' }
+    if ($gr -and "$($gr.kept)" -eq 'withdrawn') { Emit 'support-app-access' 'skipped' "the customer withdrew the support access on this installation, so nothing was changed" 'To give it again, run from the release folder:' $grantCmd }
+    elseif ($gr -and "$($gr.kept)" -eq 'unread') { Emit 'support-app-access' 'warning' 'it could not be read whether the customer withdrew the support access on this installation, so nothing was changed' 'Run setup again when the database answers. To give the access yourself, run from the release folder:' $grantCmd }
+    elseif ($gr -and $gr.ok) { Emit 'support-app-access' 'ok' "the Invardia Support app has '$($cfg.supportAccess)' access: its own read-only database user$(if ("$($cfg.supportAccess)" -eq 'setup') { ', and admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active)' }). It is not a member of the SQL admin group and not a database owner. You end it by switching the Invardia Support app off in Microsoft Entra ID"; Mark 'support-app-access' }
     else { Emit 'support-app-access' 'warning' 'the Invardia Support app could not be given its access with your rights' 'Ask a member of the SQL admin group (a database owner) to run, from the release folder:' $grantCmd }
 }
 

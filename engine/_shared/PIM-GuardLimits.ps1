@@ -642,8 +642,11 @@ function Set-PimGuardLimit {
       person, a guard without a limit / a locked guard, a value outside floor..ceiling) and when the store rejects the
       write. Returns @{ guardId; before; after; floor; ceiling; default } -- the caller audits it.
       -Value $null with -Reset puts the guard back on its default (the stored entry is removed).
+      GUARD-CHANGE-SECOND-1: with the second person for a release on, a HIGHER limit (also a reset that raises it) throws 'SECOND-PERSON -- ...' unless
+      -ApprovedBy names who approved it. -ExpectedNow: the number the approval was given for; another number now = refused.
     #>
-    param([Parameter(Mandatory)][string]$GuardId, [AllowNull()][object]$Value, [Parameter(Mandatory)][string]$By, [string]$Role = '', [switch]$Reset, [datetime]$NowUtc = [datetime]::UtcNow)
+    param([Parameter(Mandatory)][string]$GuardId, [AllowNull()][object]$Value, [Parameter(Mandatory)][string]$By, [string]$Role = '', [switch]$Reset, [datetime]$NowUtc = [datetime]::UtcNow,
+          [string]$ApprovedBy = '', [AllowNull()][object]$ExpectedNow = $null)
     if (-not (Test-PimGuardSuperAdminRole -Role $Role)) { throw 'REFUSED -- only a SuperAdmin may set the limit of a guard.' }
     if (-not "$By".Trim() -or "$By".Trim() -eq '<unauthenticated>') { throw 'REFUSED -- the person setting the limit is unknown.' }
     $id = "$GuardId".Trim().ToLowerInvariant()
@@ -664,6 +667,12 @@ function Set-PimGuardLimit {
         $text = Get-PimGuardLimitStoreText
         $parsed = ConvertFrom-PimGuardLimitsText -Text $text
         if ($parsed.error) { throw "REFUSED -- $($parsed.error). Nothing was changed." }
+        $nowVal = if ($parsed.limits.ContainsKey($id)) { [int]$parsed.limits[$id].value } else { [int]$spec.default }
+        if ($null -ne $ExpectedNow -and $nowVal -ne [int]$ExpectedNow) { throw "REFUSED -- the limit is $nowVal now, and it was $([int]$ExpectedNow) when this was asked. Nothing was changed; set it again if it is still needed." }
+        $higher = ($(if ($Reset) { [int]$spec.default } else { $new }) -gt $nowVal)
+        if ($higher -and -not "$ApprovedBy".Trim() -and (Get-Command Test-PimGuardReleaseSecondPersonOn -ErrorAction SilentlyContinue) -and (Test-PimGuardReleaseSecondPersonOn)) {
+            throw 'SECOND-PERSON -- a second SuperAdmin must approve a higher limit. Nothing was changed.'
+        }
         if ($null -eq $before) { $before = Get-PimGuardLimitState -GuardId $id -Fresh }
         $next = [ordered]@{}
         foreach ($k in @($parsed.limits.Keys | Sort-Object)) { if ($k -ne $id) { $next[$k] = [ordered]@{ value = [int]$parsed.limits[$k].value; by = "$($parsed.limits[$k].by)"; atUtc = "$($parsed.limits[$k].atUtc)" } } }

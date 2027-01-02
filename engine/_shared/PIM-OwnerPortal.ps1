@@ -16,6 +16,7 @@
   PURE functions: no SQL, no HTTP. The Manager (Open-PimManager.ps1) reads the rows and writes the one change.
 #>
 Set-StrictMode -Off
+if (-not (Get-Command Resolve-PimOwnerId -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-OwnerIdentity.ps1') }   # TYPED-OWNER-1: an owner is one person
 
 $script:PimOwnerExtendMaxDaysDefault = 365
 
@@ -23,7 +24,7 @@ function Get-PimOwnerIdentityList {
     # "a@x.com; b@x.com, c@x.com | d@x.com" -> lower-case addresses. Anything without an @ is not an owner identity.
     # R25-17: '|' too -- it is the Manager's own multi-value format; such owners got 403 on My people and no owner-review mail.
     param([AllowNull()][string]$Owners)
-    return @("$Owners" -split '[|;,\s]+' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -match '^[^@\s]+@[^@\s]+$' } | Sort-Object -Unique)
+    return @(Split-PimOwnerAddresses $Owners | Sort-Object -Unique)
 }
 
 function Get-PimOwnedDepartments {
@@ -220,7 +221,7 @@ function Invoke-PimOwnerReviewJob {
     if (-not $cs) { throw '[owner-review] no SQL store -- the admins and departments cannot be read' }
     $admins = @(Get-PimSqlRows -ConnectionString $cs -Entity 'Account-Definitions-Admins')
     $idx = @{}
-    foreach ($r in @(Get-PimSqlRows -ConnectionString $cs -Entity 'PIM-Definitions-Departments')) {
+    foreach ($r in @(Sort-PimDepartmentLines -Rows @(Get-PimSqlRows -ConnectionString $cs -Entity 'PIM-Definitions-Departments'))) {
         $n = "$(Get-PimOwnerRowValue $r @('Department','DepartmentName','Name'))".Trim(); if (-not $n) { continue }
         $idx[$n.ToLowerInvariant()] = "$(Get-PimOwnerRowValue $r @('Owners','DeptOwner','DepartmentOwner','ManagerEmail'))"
     }

@@ -127,7 +127,7 @@ if (-not (Get-Command Get-PimRevokeGuardPlan -ErrorAction SilentlyContinue)) {
 # MAKE-ELIGIBLE-1 (3.1.104): 'make-eligible' -- a bulk "make standing access eligible" over the bulk limit; approved by a
 # DIFFERENT SuperAdmin only (_approvers.ps1), bound to exactly its rows + length by its target (Get-PimMakeEligibleApprovalTarget).
 $script:PimApprovalActions  = @('offboard','revoke','disable','authoring','admin-delete','make-eligible')
-$script:PimApprovalStatuses = @('Pending','Approved','Denied','Executed','Expired')
+$script:PimApprovalStatuses = @('Pending','Approved','Denied','Executed','Expired','Withdrawn')   # Withdrawn: the person who asked took it back
 # Where approval requests live in the settings/SQL store (one JSON blob: a list).
 $script:PimApprovalSettingName = 'ApprovalRequests'
 
@@ -595,6 +595,25 @@ function Set-PimApprovalRequestExecuted {
     $new = $xOut.request
     try { if (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) { Write-PimAuditEvent -Action 'approval.request.executed' -Target "$($new.target)" -After @{ id = $new.id; action = $new.action } | Out-Null } } catch { Write-PimApprovalAuditMiss -Event 'approval.request.executed' -Target "$($new.target)" -ErrorRecord $_ }
     return [pscustomobject]@{ ok = $true; request = $new; reason = 'marked executed' }
+}
+
+function Set-PimApprovalRequestUnused {
+    # ONE-YES-ONE-CHANGE-1: gives a yes back that was taken for a change which certainly was not made. -Taken: what
+    # Set-PimApprovalRequestExecuted returned; only that very use is taken back. Returns $true / $false (it stays used). Never throws.
+    [CmdletBinding()] param([Parameter(Mandatory)][object]$Taken)
+    try {
+        $back = Update-PimApprovalRequestStore -Change {
+            param($all)
+            $all = @($all); $hit = $false
+            for ($i = 0; $i -lt $all.Count; $i++) {
+                if ("$($all[$i].id)" -ne "$($Taken.id)" -or "$($all[$i].status)" -ne 'Executed' -or (ConvertTo-PimGateUtc -Value $all[$i].executedUtc) -ne (ConvertTo-PimGateUtc -Value $Taken.executedUtc)) { continue }
+                $n = $all[$i].PSObject.Copy(); $n.status = 'Approved'; $n.executedUtc = ''; $all[$i] = $n; $hit = $true
+            }
+            return @{ write = $hit; requests = $all; result = $hit }
+        }
+    } catch { Write-Warning "  [approval] the yes $($Taken.id) could not be given back, it stays used: $($_.Exception.Message)"; return $false }
+    if ($back) { try { if (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) { Write-PimAuditEvent -Action 'approval.request.given-back' -Target "$($Taken.target)" -After @{ id = "$($Taken.id)"; because = 'the change was not made' } | Out-Null } } catch { Write-PimApprovalAuditMiss -Event 'approval.request.given-back' -Target "$($Taken.target)" -ErrorRecord $_ } }
+    return [bool]$back
 }
 
 # ---- OFFBOARDING-WITH-APPROVAL ----------------------------------------------

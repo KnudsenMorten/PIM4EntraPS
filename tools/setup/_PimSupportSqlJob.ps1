@@ -64,7 +64,7 @@ function Get-PimSupportSqlJobFunctionNames {
              'Get-PimSupportJitProcedureText', 'Get-PimSupportJitSqlVersionProcedureName', 'Get-PimSupportJitSqlText', 'Get-PimSupportJitSqlHash', 'Get-PimSupportJitSqlVersionProcedureText', 'Get-PimSupportJitInstallBatches', 'Get-PimSupportJitInstallFactsSql', 'ConvertFrom-PimSupportJitAnswer',
              'Get-PimSupportJitFirstLine', 'Test-PimSupportJitNotInstalled', 'Invoke-PimSupportJitGrant', 'Invoke-PimSupportJitRevoke',
              'Invoke-PimSupportJitSweep', 'Get-PimSupportJitState', 'Get-PimSupportJitStateSummary', 'Test-PimSupportJitNeedsLook', 'Get-PimSupportJitExecuteGrants', 'Get-PimSupportJitRightsLines',
-             'Get-PimSupportJitRecordedConsentSql', 'Test-PimSupportJitConsentKept', 'Invoke-PimSupportJitInstall',
+             'Get-PimSupportJitRecordedConsentSql', 'Test-PimSupportJitConsentKept', 'Get-PimSupportJitWithdrawnSql', 'Read-PimSupportJitWithdrawn', 'Invoke-PimSupportJitInstall',
              'Get-PimSupportGrantAuditAction',   # SUPPORT-EXTEND-AUDIT-1: the job's audit row names an extension as one
              # UPDATER-OLD-USER-OWNER-1 (mode consent, when the updater names itself): the old updater user, db_owner reported
              'ConvertTo-PimSqlSid', 'Get-PimDropUsersPlan', 'Get-PimDropUsersReadQuery', 'Test-PimDropUsersSqlSafe',
@@ -189,7 +189,7 @@ try {
         try { & $jobAudit ([pscustomobject][ordered]@{ action = 'support.access.install'; target = 'the support access procedures'; source = 'job'; consented = "$($i.consented)"; result = $(if ($i.ok) { 'ok' } else { 'failed' }); detail = (@($i.problems) -join '; ') }) }
         catch { Write-SupportSqlLine ('WARNING the audit record of the installation could not be written: ' + ((("$($_.Exception.Message)" -split "`n")[0]).Trim())) }
         $result = [ordered]@{ ok = [bool]$i.ok; state = $(if ($i.ok) { 'installed' } else { 'failed' }); mode = 'install'; consented = "$($i.consented)"; userName = $userName
-                              procedures = @($i.procedures); problem = (@($i.problems) -join '; ') }
+                              procedures = @($i.procedures); problem = (@($i.problems) -join '; '); withdrawn = $(if ($i.ok) { $false } else { Read-PimSupportJitWithdrawn -Sql $sql }) }   # $null = it could not be read
         Write-SupportSqlLine ('RESULT ' + ($result | ConvertTo-Json -Compress -Depth 4))
         if ($i.ok) { $rc = 0 }
     } elseif ($mode -eq 'consent') {
@@ -203,8 +203,9 @@ try {
         $sessLevel = "$($env:PIM_SUPPORTSQL_JIT_SESSION_LEVEL)".Trim().ToLowerInvariant(); if (-not $sessLevel) { $sessLevel = 'setup' }
         if ($action -eq 'open-admin' -and -not (Test-PimSupportJitSessionWithinConsent -Session $sessLevel -Consent $consent)) { throw "open-admin needs consent setup and a setup support session; troubleshoot is read only (session '$sessLevel', Invardia's consent '$consent') -- nothing was given" }
         $cp = New-Object System.Collections.Generic.List[string]
-        # 1. the support-session step with Invardia's consent (idempotent; for none: every grant closed, the user removed)
-        $i = Invoke-PimSupportJitInstall -Sql $sql -SupportAppId $appId -ConsentLevel $consent -UserName $userName -SetBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)"
+        # 1. the support-session step with Invardia's consent (idempotent; for none: every grant closed, the user removed). A withdrawal by the
+        # customer is never overwritten here: only a new consent given by the customer (the modes install and standing) brings the access back
+        $i = Invoke-PimSupportJitInstall -Sql $sql -SupportAppId $appId -ConsentLevel $consent -UserName $userName -SetBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)" -KeepWithdrawal
         foreach ($ip in @($i.problems)) { $cp.Add("$ip") }
         foreach ($fi in @($i.findings | Where-Object { $_ })) { Write-SupportSqlLine "FINDING $fi -- nothing was taken away" }
         $g = $null; $cl = $null
@@ -670,12 +671,15 @@ function Invoke-PimSupportSqlJobGrant {
         # The updater hands in its own Graph here (its -Graph stays $null, so the Support-app lookup of step 2 is unchanged).
         [scriptblock]$AdminGroupGraph,
         [string]$SqlAdminGroupName = 'grp-pim-sql-admins',
+        # remove-user of an update job that does not know whether the customer withdrew: the group is looked at only
+        [switch]$AdminGroupLookOnly,
         [switch]$WhatIfOnly
     )
     $api = Get-PimSupportSqlJobAcaApi
-    # SECAUDIT-1a: a support session's CLOSE takes back EVERYTHING its open gave -- the database role (the job, signed
-    # procedure) AND any SQL admin group membership of the Support app (Invoke-PimSupportSqlAdminGroupClose, read back)
+    # SECAUDIT-1a: a support session's CLOSE takes back EVERYTHING its open gave: the database role (the job, signed procedure). It gives nothing
+    # in the SQL admin group, so there the close only LOOKS ($lookOnly); only the end of the support access (remove-user) takes a membership out
     $closing = ($Mode -eq 'close' -or ($Mode -eq 'consent' -and "$ConsentAction".Trim().ToLowerInvariant() -in @('close-admin', 'remove-user')))
+    $lookOnly = [bool]($AdminGroupLookOnly -or "$ConsentAction".Trim() -ine 'remove-user')
     $groupGraph = if ($AdminGroupGraph) { $AdminGroupGraph } else { $Graph }
     # on a CLOSE an early return still runs the SQL admin group close ($finish) -- "nothing was changed"
     # then means the database part only, and says so
@@ -700,8 +704,7 @@ function Invoke-PimSupportSqlJobGrant {
         try { return (& $Arm 'GET' "${P}?api-version=$api" $null) }
         catch { if ("$($_.Exception.Message)" -match $notFound) { return $null }; throw }
     }
-    # ---- 7. SECAUDIT-1a CLOSE: the Support app's SQL admin group membership (what a session may have given beside the
-    # database role) is taken back and READ BACK. On EVERY close path -- the early returns too (no
+    # ---- 7. SECAUDIT-1a CLOSE: the Support app's place in the SQL admin group is READ (remove-user: taken back and read back). On EVERY close path -- the early returns too (no
     # database job, a foreign job of the one-time name, a failed read), not only after the job ran: the group close does not
     # depend on the database step. Only on a close (never on an open), never on -WhatIfOnly, at most once per call.
     $gcState = @{ done = $false }
@@ -711,7 +714,7 @@ function Invoke-PimSupportSqlJobGrant {
         if ($groupGraph) {
             # the group is the SQL server's Entra admin: found by the server's admin sid (READ only, in the helper), else by name
             $srvName = if ($res.plan -and "$($res.plan.sqlServer)".Trim()) { "$($res.plan.sqlServer)" } else { '' }
-            $gc = Invoke-PimSupportSqlAdminGroupClose -Graph $groupGraph -SupportAppId $SupportAppId -GroupName $SqlAdminGroupName -Sleep $Sleep `
+            $gc = Invoke-PimSupportSqlAdminGroupClose -Graph $groupGraph -SupportAppId $SupportAppId -GroupName $SqlAdminGroupName -Sleep $Sleep -LookOnly:$lookOnly `
                       -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SqlServerName $srvName
             $res.sqlAdminGroup = $gc
             if ($gc.ok) { & $say "SQL admin group: $($gc.detail)" $(if ("$($gc.state)" -eq 'removed') { 'Yellow' } else { 'Green' }) }
@@ -888,6 +891,7 @@ function Invoke-PimSupportSqlJobGrant {
             $log = ConvertFrom-PimSupportSqlJobLog -Lines $lines
             $res.logLines = @($log.lines); $res.result = $log.result
             if (@($log.lines).Count) { & $say "the job's log ($(@($log.lines).Count) line(s)):"; foreach ($ln in @($log.lines)) { Write-Host "    | $ln" -ForegroundColor DarkGray } }
+            elseif (-not $Logs) { & $say "this run does not wait for the job's log, and the result is not judged by it: the database and the SQL admin group are read themselves (the log is in the environment's Log Analytics workspace a few minutes after the run: ContainerAppConsoleLogs_CL, ContainerGroupName_s startswith '$exec')" 'DarkGray' }
             else { & $say "the job's log could not be read (it reaches the environment's Log Analytics workspace a few minutes after the run: ContainerAppConsoleLogs_CL, ContainerGroupName_s startswith '$exec')" 'DarkGray' }
 
             # ---- the verdict

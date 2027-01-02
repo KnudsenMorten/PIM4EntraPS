@@ -221,6 +221,7 @@ function Get-PimAccountStatePinText {
         'claimed'  { return ' A delete was started and never confirmed: nothing more is done until an operator confirms the delete again.' }
         'failed'   { return ' The last delete call failed; the next engine run tries it again (the same account only).' }
         'deleted'  { return ' The pinned delete was done once; it acts on no account again.' }
+        'closed'   { return ' It is not deleted: it was a named emergency account, so the order is closed. Deleting it needs a new order.' }
     }
     return " The stored delete pin has a state PIM Manager does not recognise ($st)."
 }

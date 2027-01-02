@@ -59,30 +59,31 @@ function Get-PimConfigBackupSettingDenyList {
         # They are changed on their own pages only.
         identity = @('License', 'Licence', 'LicenceState', 'Edition', 'EditionUpgrade', 'InstallId', 'TelemetryInstallId',
                      'ReconcileRemovalMode', 'EnableAutomaticOffboarding', 'GuardReleaseSecondPerson',
+                     'GuardLeaverFirstTime',   # LEAVER-FIRST-TIME-AUTO-1: a restore must never switch "without asking" on; it is changed on Guards only
                      # SECOND-PERSON-OPTIONAL-1: a restore must never switch the second person off; it is changed on its own card only
                      'SecondPersonApproval', 'SecondPersonApprovalChange', 'ApprovalSelfApprove',
                      'InstallKeyClaimState', 'InvardiaInstallKeySource', 'SchedulerTickJobId', 'DemoMode', 'DemoGuestGroup',   # s98: a restore never flips demo mode
                      # ENFORCE-SAFE-WAY-1 (3.1.97): the signed-request mode changes only through POST /api/signed-requests/mode (7 clean
                      # days before enforce; leaving enforce is mailed)
                      'SignedRequests', 'SignedRequestStats', 'SignedRequestJudged', 'SupportChangeHeld', 'SignedProofAlertState', 'SignedRequestsRecorded', 'SignedRequestsTrail', 'SignedRequestsTrailIndex')
-        state    = @('AccessGrantMigration', 'EnvSuperAdminBinding', 'EnvAdminBinding', 'DepartmentOwnerBinding', 'UpdateState', 'UpdateBegun', 'UpdateNowState', 'UpdateNowAudited', 'UpdateSwitchMarks', 'SecurityReleaseTaken', 'SignedReleasesKept', 'UpdateBrokenHere', 'UpdateFirstStart', 'ImagesThatWorked',
+        state    = @('AccessGrantMigration', 'EnvSuperAdminBinding', 'EnvAdminBinding', 'DepartmentOwnerBinding', 'UpdateState', 'UpdateBegun', 'UpdateRunOpen', 'UpdateNowState', 'UpdateNowAudited', 'UpdateSwitchMarks', 'SecurityReleaseTaken', 'SignedReleasesKept', 'UpdateBrokenHere', 'UpdateFirstStart', 'ImagesThatWorked',
                      'EngineRightLeftSaid', 'SqlAdminPeopleSaid', 'UpdateWatchdogUnread', 'UpdaterSupportSweepProblem', 'UplinkSupportSweepProblem',   # what was already said or counted: an old copy would silence it
                      'SchedulerTriggers', 'JobRunHistory', 'ConvergenceState', 'EngineItemFailures',
                      'HybridWorkerHeartbeat', 'HybridAdSyncLive', 'HybridAdSyncLiveWatch', 'RecalcSignature', 'RecalcEntitySignatures',
-                     'CommitWatch', 'CommitOutcomes', 'AlertFeed', 'AlertReceipts', 'DriftAlertState', 'DatabaseJobCheck', 'UplinkState', 'LicenceRequestState',
+                     'CommitWatch', 'CommitOutcomes', 'AlertFeed', 'AlertReceipts', 'DriftAlertState', 'DatabaseJobCheck', 'UplinkState', 'LicenceRequestState', 'LicenceRequestAsked',
                      'UnmanagedAdmins', 'AzResPolicyMassHold', 'AzResPolicyMassChangeApproval', 'GroupsPolicyMassHold',
                      'GroupsPolicyMassChangeApproval', 'EntraRolePolicyMassHold', 'EntraRolePolicyMassChangeApproval',   # CODE REVIEW 2 (2026-10-13): a restore never brings back a policy hold or approval
                      'RemoveRowAbsentSeen', 'TenantCacheState', 'RingOrder', 'WorkloadPrereqs', 'CutoverState', 'PendingChanges',
                      'ApprovalRequests', 'GuardTrips', 'RunWaits', 'AccessReviewCampaigns', 'AccessReviewCycleState', 'AccessReviewReminders',
                      'AutoExtendDecisions', 'AccessEndState', 'AccessEndsKnown', 'AutoExtendOutlook', 'CompanyReviewCampaigns', 'OwnerReviews', 'RfaRequests',
                      'DiscoveryBaseline', 'DiscoveryRoleBaseline', 'DownlinkIntents', 'DownlinkIntentsApplied', 'TakenBackHere', 'SharedNamesNotTaken', 'SharedPeopleNotGiven', 'SharedPackageRefused', 'DownlinkApplied',
-                     'EngineDesiredCounts', 'AdminOffboardState', 'AdminSessionsOwed', 'AdminAccountSeen', 'AdminAccountKnown', 'ConformanceTemplateState', 'AccessPackageBindings',
+                     'EngineDesiredCounts', 'AdminOffboardState', 'AdminSessionsOwed', 'AdminAccountSeen', 'AdminAccountKnown', 'AdminAccountKnownAd', 'EmergencyAccountsForWorker', 'GuardHoldsWorker', 'GuardReleasesUsed', 'DatabaseLook', 'ServerGroupsWritten', 'ConformanceTemplateState', 'AccessPackageBindings',
                      'DefenderRoleCreatePending', 'IntakeRequests', 'LifecycleEscalationLog', 'ChangeQueue', 'DesiredState',
                      'DockerBuildRequest', 'SchedulerState', 'SchedulerLease',
                      # PIM 100.119 B1: the guards' own records. An old copy written over the live one would make a consumed or
                      # revoked approval / release ACTIVE again (used = []), and move a limit with no 'guard.limit' audit.
                      # A limit is set by a SuperAdmin on the Guards page, never by a restore.
-                     'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'LeaverHoldMail', 'LeaverOpen', 'AdminTapHeld', 'PassReceivers', 'SupportProposalMailState', 'GuardLimits',
+                     'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'LeaverHoldMail', 'LeaverOpen', 'AdminTapHeld', 'PassReceivers', 'OwnerIdentities', 'OwnerOtherAccount', 'OwnerAccountGone', 'SupportProposalMailState', 'GuardLimits',
                      # review 1 fixes 2026-10-13 (decision 54): a restored delete pin would make a tombstone ACTIVE again
                      'AdminDeletePins',
                      # PIM 100.123: the AD clean-up / server-group approvals and the worker's own records -- an old approval restored would be usable again
@@ -648,7 +649,7 @@ function Get-PimConfigBackupSettingRestoreRoute {
     param([Parameter(Mandatory)][string]$Name)
     if ((Test-PimConfigBackupSettingExcluded -Name $Name).excluded) { return 'none' }
     if ($Name -ieq 'BreakGlassAccounts') { return 'breakglass' }
-    if ($Name -in 'EmergencyOverride', 'EmergencyHistoryCheck', 'BreakGlassAccountIds', 'EmergencyAccountHeld', 'EmergencyAccountsLook') { return 'none' }   # the last three are notes of the engine, not settings
+    if ($Name -in 'EmergencyOverride', 'SupportGroupReport', 'EmergencyHistoryCheck', 'BreakGlassAccountIds', 'EmergencyAccountHeld', 'EmergencyAccountsLook', 'EmergencyListLooked', 'EmergencyUnnamedGuard', 'EmergencyListUnknownSince', 'StandingGlobalAdmins') { return 'none' }   # the last seven are notes of the engine, not settings
     # ACCESS-ROLLBACK-1: the old access list. The access table decides; an older copy of the list would read as "removed under an earlier version".
     if ($Name -ieq 'ManagerAccess') { return 'none' }
     return 'direct'
@@ -1086,7 +1087,7 @@ function Invoke-PimConfigBackupRestoreCommit {
     <#
       PIM s98.3 / CONFIG-1.4: COMMIT A RESTORE PLAN (New-PimConfigBackupRestoreRowPlan, one per entity) server-side, as -Actor
       (default: the system actor of this process). The SAME store path the Manager's restore commit ends in: a full-set
-      replace per entity (Set-PimSqlEntityRowsTransactional, one transaction each), journaled in pim.CommitJournal with
+      replace per entity (Set-PimSqlEntityRowsTransactional, all in one transaction: ONE-SAVE-1), journaled in pim.CommitJournal with
       Source 'restore' under ONE commit id for the whole restore, audited config.restore per entity, and the engine asked to
       reconcile (Request-PimCommit) -- never a direct pim.Rows write. Shared by the demo-baseline-restore job and any
       server-side caller (the GUI's restore commit can call it with the signed-in person as -Actor).
@@ -1143,23 +1144,33 @@ function Invoke-PimConfigBackupRestoreCommit {
     $prev = Set-PimCommitJournalContext -Context $ctx
     $written = New-Object System.Collections.Generic.List[object]; $errors = New-Object System.Collections.Generic.List[object]
     try {
-        foreach ($p in $todo) {
-            $rows = @($p.items | ForEach-Object { ConvertFrom-PimConfigBackupJson -Json $_.json } | Where-Object { $null -ne $_ })
-            try {
-                # SAVE-ONLY-OWN-1: only when the list is still the one the plan was made on
-                $asSeen = @{}
-                if ($p -is [System.Collections.IDictionary] -and $p.Contains('seen')) { $asSeen.SeenRows = @(@($p.seen) | Where-Object { "$_".Trim() } | ForEach-Object { ConvertFrom-Json -InputObject $_ }) }
-                $w = Set-PimSqlEntityRowsTransactional -ConnectionString $ConnectionString -Entity "$($p.entity)" -Base "$($p.entity)" -Rows $rows -AllowEmpty @asSeen
-                $one = [ordered]@{ entity = "$($p.entity)"; adds = [int]$p.adds; modifies = [int]$p.modifies; removes = [int]$p.removes; rowCount = $(if ($w -and $null -ne $w.rowCount) { [int]$w.rowCount } else { $rows.Count }) }
-                $written.Add($one)
+        # ONE-SAVE-1: every list of the restore in one transaction: all of them are put back, or none is
+        $sets = @(foreach ($p in $todo) {
+            # SAVE-ONLY-OWN-1: only when the list is still the one the plan was made on
+            $asSeen = @{}
+            if ($p -is [System.Collections.IDictionary] -and $p.Contains('seen')) { $asSeen.SeenRows = @(@($p.seen) | Where-Object { "$_".Trim() } | ForEach-Object { ConvertFrom-Json -InputObject $_ }) }
+            @{ entity = "$($p.entity)"; asSeen = $asSeen; rows = @($p.items | ForEach-Object { ConvertFrom-PimConfigBackupJson -Json $_.json } | Where-Object { $null -ne $_ }) }
+        })
+        $mark = @{ at = 0; got = @() }
+        try {
+            $mark.got = @((Invoke-PimSqlTogether -ConnectionString $ConnectionString -Parts @({
+                param($restoreConnection, $restoreTx)
+                for ($n = 0; $n -lt $sets.Count; $n++) {
+                    $mark.at = $n; $one = $sets[$n]; $seenArgs = $one.asSeen
+                    Set-PimSqlEntityRowsTransactional -ConnectionString $ConnectionString -Entity $one.entity -Base $one.entity -Rows $one.rows -AllowEmpty @seenArgs -Connection $restoreConnection -Transaction $restoreTx
+                }
+            }))[0])
+            for ($i = 0; $i -lt $todo.Count; $i++) {
+                $p = $todo[$i]; $w = $mark.got[$i]
+                $written.Add([ordered]@{ entity = "$($p.entity)"; adds = [int]$p.adds; modifies = [int]$p.modifies; removes = [int]$p.removes; rowCount = $(if ($w -and $null -ne $w.rowCount) { [int]$w.rowCount } else { @($sets[$i].rows).Count }) })
                 Write-PimConfigBackupAudit -ConnectionString $ConnectionString -Actor $Actor -ActorSource $ActorSource -Action 'config.restore' -Target "rows:$($p.entity)" `
                     -Before ([ordered]@{ rows = [int]$p.beforeCount }) -After ([ordered]@{ backupId = "$BackupId"; commitId = $cid; rows = [int]$p.afterCount; adds = [int]$p.adds; modifies = [int]$p.modifies; removes = [int]$p.removes; removedKeys = @($p.removedKeys) })
-            } catch {
-                $errors.Add([ordered]@{ entity = "$($p.entity)"; error = "$($_.Exception.Message)" })
-                Write-PimConfigBackupAudit -ConnectionString $ConnectionString -Actor $Actor -ActorSource $ActorSource -Action 'config.restore' -Target "rows:$($p.entity)" `
-                    -After ([ordered]@{ backupId = "$BackupId"; commitId = $cid; error = "$($_.Exception.Message)" }) -Result 'error'
-                break   # the entities after it are not written: the run fails and the next run starts again from the diff
             }
+        } catch {
+            $p = $todo[$mark.at]
+            $errors.Add([ordered]@{ entity = "$($p.entity)"; error = "$($_.Exception.Message)" })
+            Write-PimConfigBackupAudit -ConnectionString $ConnectionString -Actor $Actor -ActorSource $ActorSource -Action 'config.restore' -Target "rows:$($p.entity)" `
+                -After ([ordered]@{ backupId = "$BackupId"; commitId = $cid; error = "$($_.Exception.Message)" }) -Result 'error'
         }
     } finally { [void](Set-PimCommitJournalContext -Context $prev) }
     # 3) like every commit: the engine reconciles what was put back

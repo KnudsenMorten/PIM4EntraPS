@@ -86,7 +86,9 @@ function Get-PimManagerAppSupportNeverSettable {
              # who is told: an alert, a mail or a job that support could switch off or send elsewhere
              'Alerting', 'EmailControls', 'MailNotifications', 'MailTemplates', 'MailboxSetup', 'PendingReminders', 'JobSchedule', 'DriftAlertCadence', 'BreakGlassAccountsChange',
              # the second person: support switches it on through ApprovalSelfApprove = off, and never off
-             'SecondPersonApproval', 'SecondPersonApprovalChange')
+             'SecondPersonApproval', 'SecondPersonApprovalChange',
+             # a guard: only a SuperAdmin of this install lets accounts go off without a yes
+             'GuardLeaverFirstTime')
 }
 
 function Test-PimManagerAppSupportSettable {
@@ -501,6 +503,7 @@ function Get-PimManagerAppTierMap {
         (& $e 'POST'   '^/api/signed-requests/mode$'               3 'security' '' 'signed requests: the request-signing mode (off / observe / enforce) -- SuperAdmin only')
         (& $e 'ANY'    '^/api/settings/breakglass-accounts/request(?:/[\w\.-]+)?$' 3 'security' '' 'break-glass change requests and decisions')
         (& $e 'PUT'    '^/api/license$'                            3 'security' '' 'licence')
+        (& $e 'POST'   '^/api/license/request$'                    3 'security' '' 'a person asks Invardia for a licence')
         (& $e 'PUT'    '^/api/settings/edition$'                   3 'security' '' 'edition')
         (& $e 'PUT'    '^/api/settings/approvers$'                 3 'security' '' 'approvers (who approves)')
         (& $e 'POST'   '^/api/settings/approvers/import$'          3 'security' '' 'approvers import (who approves)')
@@ -509,10 +512,12 @@ function Get-PimManagerAppTierMap {
         (& $e 'ANY'    '^/api/settings/second-person/request(?:/[\w\.-]+)?$' 3 'security' '' 'second-person rule: the request to switch it off, and its decision')
         (& $e 'PUT'    '^/api/settings/pending-second-approver$'   3 'security' '' 'second-person rule: a second administrator commits staged changes')
         (& $e 'PUT'    '^/api/settings/guard-release-second-person$' 3 'security' '' 'second-person rule: releasing a guard')
+        (& $e 'PUT'    '^/api/settings/guard-leaver-first-time$'   3 'security' '' 'a guard: are accounts seen for the first time switched off without a yes')
         (& $e 'PUT'    '^/api/settings/invardia-connect$'          3 'security' '' 'the support connection (who from outside may act)')
         (& $e 'POST'   '^/api/settings/mail/relay-password$'       3 'security' '' 'a secret value: a SuperAdmin hands the relay password over sealed, never an application')
         (& $e 'PUT'    '^/api/settings/admin-domain$'              3 'security' '' 'the domain admin accounts sign in with')
         (& $e 'PUT'    '^/api/settings/department-owners-reader$'  3 'security' '' 'gives department owners sign-in to the Manager')
+        (& $e 'ANY'    '^/api/settings/owner-identities(?:/confirm)?$' 3 'security' '' 'ties an owner, who approves, to one account')
         (& $e 'PUT'    '^/api/settings/departments$'               3 'security' '' 'department owners approve and act as delegated administrators')
         (& $e 'POST'   '^/api/settings/departments/import$'        3 'security' '' 'department owners import (who approves and acts)')
         (& $e 'PUT'    '^/api/settings/demo-mode$'                 3 'security' '' 'demo mode lets a guest group sign in')
@@ -630,7 +635,8 @@ function Get-PimManagerAppPersonOnlySettings {
         BreakGlassAccounts = 'break-glass accounts'; Edition = 'edition'; License = 'licence'; Approvers = 'who approves'
         SecondPersonApproval = 'second-person rule'; SecondPersonApprovalChange = 'second-person rule'
         ApprovalSelfApprove = 'second-person rule'; PendingSecondApprover = 'second-person rule'; GuardReleaseSecondPerson = 'second-person rule'
-        DepartmentOwnersGetReader = 'department owners sign in'; Departments = 'department owners approve and act'; DemoMode = 'a guest group signs in'
+        GuardLeaverFirstTime = 'a guard: accounts seen for the first time are switched off without a yes'
+        DepartmentOwnersGetReader = 'department owners sign in'; Departments = 'department owners approve and act'; OwnerIdentities = 'which account an owner is'; DemoMode = 'a guest group signs in'
         FeatureGates = 'holds the second-approver switch'; DiscoveryAutoCreate = 'creates group definitions without a person'
         Scenario ='which tenant governs this one'; RfaSettings = 'the applications that may request access'; HybridAd = 'the hybrid worker (Tier 0)'; InvardiaConnect = 'the support connection'; SupportFixMode = 'who may act without approval'
     }
@@ -931,7 +937,7 @@ function Get-PimManagerAppImportRefusal {
 function Get-PimManagerAppExportReadOnlyNames {
     # PURE. The settings an application export shows READ-ONLY beside the copyable sections (what a person sees in Settings).
     return @('EnvironmentName', 'NumberFormatDefault', 'CompanyName', 'SupportEmail', 'PendingReminders', 'ActivatorTargets', 'MailNotifications', 'ManagementReport', 'DriftAlertCadence',
-             'AuditRetentionMonths', 'ConfigBackupRetentionDays', 'SecondPersonApproval', 'ApprovalSelfApprove', 'PendingSecondApprover', 'GuardReleaseSecondPerson', 'DepartmentOwnersGetReader',
+             'AuditRetentionMonths', 'ConfigBackupRetentionDays', 'SecondPersonApproval', 'ApprovalSelfApprove', 'PendingSecondApprover', 'GuardReleaseSecondPerson', 'GuardLeaverFirstTime', 'DepartmentOwnersGetReader',
              'AutoExtendPolicy', 'Scenario', 'Edition', 'DemoMode')
 }
 

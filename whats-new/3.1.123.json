@@ -1,0 +1,50 @@
+{
+  "version": "3.1.123",
+  "date": "2026-12-31",
+  "type": "feature",
+  "summary": "A newer change is never overwritten by an older one, a save is done completely or not at all, and accounts in your own Active Directory can be switched off without a yes.",
+  "new": [
+    {
+      "title": "Your own programs and the API: read first",
+      "text": "A program that changes administrators, departments, companies, end dates or the access list must also send what it had read before. Otherwise nothing is saved: it gets answer 409, and readField names the missing field."
+    },
+    {
+      "title": "Accounts in your own Active Directory",
+      "text": "On Guards a SuperAdmin can choose that accounts seen for the first time, that should already be off, are switched off without a yes. Until then PIM Manager asks first."
+    },
+    {
+      "title": "A newer change stays",
+      "text": "If somebody changed the same line after you opened it, you see both values and choose. Imports and most planned jobs follow this too. The fetch from a managing company can still overwrite when a shared group is renamed."
+    },
+    {
+      "title": "Saved means saved",
+      "text": "All lists in one save are saved together, or none. A save that needs a second person changes nothing before the yes. What you prepared comes back in the same browser after a new sign-in, for 7 days."
+    },
+    {
+      "title": "Stronger protection",
+      "text": "Raising a guard limit, or switching off the second person for a release, can also need a second SuperAdmin. Changes to emergency accounts are refused at once. Owners, sponsors and approvers are picked from the list of people."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Exactly one administrator or group",
+      "text": "Importing exactly one administrator, or duplicating a group to exactly one new name, did not work. Both work now. In an earlier version, make that one by hand."
+    },
+    {
+      "title": "Discovery",
+      "text": "Discovery opens with nothing ticked, and says who gets access before you prepare a suggestion."
+    },
+    {
+      "title": "Importing departments",
+      "text": "An owner that is already set stays. If the file or Entra has another owner, you see both and choose."
+    },
+    {
+      "title": "Accounts that should go off",
+      "text": "In your own Active Directory: if the mail about accounts that wait for your yes can't be sent, the other accounts still go off, and the Jobs page says that the mail failed."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "A job that Azure stopped starts again by itself. What you type in a list stays when new data arrives. A new package is asked for at once when you change which companies a right reaches."
+    }
+  ]
+}

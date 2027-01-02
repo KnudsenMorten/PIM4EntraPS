@@ -14,11 +14,11 @@
       * a group definition and its workload binding row(s) are ONE unit; -Only narrows to some groups and is always
         WIDENED to whole units -- never a group without its workload role, never a role without its group;
       * a row carrying the all-zero subscription is a placeholder and never imported (REQ 70.13).
-    COMMIT, per entity, definitions first (the Manager's Invoke-PimManagerSafeCommit shape):
+    COMMIT, all lists of the pack in ONE transaction, definitions first (the Manager's Invoke-PimManagerSafeCommit shape):
       snapshot (New-PimCommitSnapshot + Save-PimSqlBackupSnapshot) -> Set-PimSqlEntityRowsTransactional with the CURRENT
       rows + the new ones (never -AllowEmpty: this only ever ADDS), one transaction: a failure writes nothing
       (Invoke-PimCommitTransaction; refused when the list changed in the meantime) -> prune to the last 10 snapshots.
-      A failure in a later entity takes the lines this pack added out again, and only those, so a pack never lands half
+      A failure in a later entity rolls the earlier ones back too, so a pack never lands half
       (a group without its binding is the orphan units exist to prevent).
       Refused BEFORE any write: an added row whose STORE key collides with another row of the entity (the store keys
       workload bindings on GroupTag alone -- BUG-204 -- so the add would overwrite an existing binding).
@@ -215,35 +215,46 @@ try {
                 if (-not $PSCmdlet.ShouldProcess("template:$id ($($plan.missingCount) row(s) in $(@($plan.missing.Keys) -join ', '))", 'import')) {
                     $pr.status = 'whatIf'
                 } else {
-                    # 3) COMMIT per entity: snapshot -> transactional apply (current + new; adds only; nothing written on failure) -> prune.
+                    # 3) COMMIT: snapshots -> transactional apply (current + new; adds only; nothing written on failure) -> prune.
                     try { Initialize-PimBackupStore -ConnectionString $cs } catch { Write-Warning "  [backup] init store failed: $($_.Exception.Message)" }
-                    foreach ($b in (Get-PimImportEntityOrder -Bases @($plan.missing.Keys))) {
-                        # Re-read right before the write. IMPORT-BESIDE-1: when somebody saves this list in between, the write is refused; then it is
-                        # read again and only this import's lines are added to what is there now (three turns, then the import says it did not work).
-                        for ($turn = 1; ; $turn++) {
-                        $fresh = @(Get-PimSqlRows -ConnectionString $cs -Entity $b)
-                        $have = @{}
-                        foreach ($r in $fresh) { $k = Get-PimTemplateRowKey -Base $b -Row $r; if ($k) { $have[$k.ToLowerInvariant()] = $true } }
-                        $new = @(@($plan.missing[$b]) | Where-Object { -not $have.ContainsKey("$(Get-PimTemplateRowKey -Base $b -Row $_)".ToLowerInvariant()) })
-                        $rowsOut = @($fresh) + @($new)
-                        $snap = New-PimCommitSnapshot -Entity $b -Base $b -Rows $fresh -Header (Get-PimImportHeader -Rows $rowsOut) -By "$actor" -Reason "template import: $id v$($pack.version)"
-                        $failAfter = if ("$TestFailApplyEntity".Trim() -and "$TestFailApplyEntity" -eq $b) { 1 } else { -1 }
+                    # ONE-SAVE-1: every list of the pack in one transaction: all of it, or nothing.
+                    # Re-read right before the write. IMPORT-BESIDE-1: when somebody saves one of these lists in between, the write is refused; then they are
+                    # read again and only this import's lines are added to what is there now (three turns, then the import says it did not work).
+                    for ($turn = 1; ; $turn++) {
+                        $lists = @(foreach ($b in (Get-PimImportEntityOrder -Bases @($plan.missing.Keys))) {
+                            $fresh = @(Get-PimSqlRows -ConnectionString $cs -Entity $b)
+                            $have = @{}
+                            foreach ($r in $fresh) { $k = Get-PimTemplateRowKey -Base $b -Row $r; if ($k) { $have[$k.ToLowerInvariant()] = $true } }
+                            $new = @(@($plan.missing[$b]) | Where-Object { -not $have.ContainsKey("$(Get-PimTemplateRowKey -Base $b -Row $_)".ToLowerInvariant()) })
+                            $rowsOut = @($fresh) + @($new)
+                            @{ base = $b; fresh = $fresh; new = $new; rowsOut = $rowsOut
+                               snap = (New-PimCommitSnapshot -Entity $b -Base $b -Rows $fresh -Header (Get-PimImportHeader -Rows $rowsOut) -By "$actor" -Reason "template import: $id v$($pack.version)")
+                               failAfter = $(if ("$TestFailApplyEntity".Trim() -and "$TestFailApplyEntity" -eq $b) { 1 } else { -1 }) }
+                        })
                         # Plain script blocks, NOT .GetNewClosure(): a closure is bound to a dynamic module whose parent is the
                         # GLOBAL scope, so the store functions dot-sourced into this script would not resolve inside it.
-                        $save    = { param($s) Save-PimSqlBackupSnapshot -ConnectionString $cs -Snapshot $s }
+                        $save    = { foreach ($l in $lists) { Save-PimSqlBackupSnapshot -ConnectionString $cs -Snapshot $l.snap } }
                         $apply   = {
-                            $r = Set-PimSqlEntityRowsTransactional -ConnectionString $cs -Entity $b -Base $b -Rows $rowsOut -FailAfter $failAfter -SeenRows $fresh
-                            [pscustomobject]$r
+                            $wrote = Invoke-PimSqlTogether -ConnectionString $cs -Parts @({
+                                param($packConnection, $packTx)
+                                foreach ($l in $lists) {
+                                    $b = $l.base; $fresh = $l.fresh; $failAfter = $l.failAfter
+                                    [void](Set-PimSqlEntityRowsTransactional -ConnectionString $cs -Entity $b -Base $b -Rows $l.rowsOut -FailAfter $failAfter -SeenRows $fresh -Connection $packConnection -Transaction $packTx)
+                                }
+                            })
+                            $null = $wrote
                         }
-                        $prune   = { [void](Invoke-PimSqlBackupRetention -ConnectionString $cs -Entity $b -Keep $backupKeep) }
-                        try { $tx = Invoke-PimCommitTransaction -Snapshot $snap -ApplyScript $apply -SaveSnapshotScript $save -PruneScript $prune; break }
-                        catch { if ($turn -ge 3 -or -not (Test-PimSqlListChangedError -ErrorRecord $_)) { throw }; Note "${b}: somebody saved this list in between -- it is read again" }
-                        }
-                        $own = @{}; foreach ($r in $new) { $k = "$(Get-PimTemplateRowKey -Base $b -Row $r)".ToLowerInvariant(); if ($k) { $own[$k] = $true } }
-                        $applied.Add(@{ base = $b; snapshot = $snap; own = $own })
-                        $pr.snapshots = @($pr.snapshots) + @("$($tx.snapshotId)")
-                        $pr.added[$b] = @($new).Count
-                        Note ("committed {0}: +{1} (snapshot {2})" -f $b, @($new).Count, $tx.snapshotId)
+                        $prune   = { foreach ($l in $lists) { [void](Invoke-PimSqlBackupRetention -ConnectionString $cs -Entity $l.base -Keep $backupKeep) } }
+                        try { [void](Invoke-PimCommitTransaction -Snapshot $lists[0].snap -ApplyScript $apply -SaveSnapshotScript $save -PruneScript $prune); break }
+                        catch { if ($turn -ge 3 -or -not (Test-PimSqlListChangedError -ErrorRecord $_)) { throw }; Note 'somebody saved one of these lists in between -- they are read again' }
+                    }
+                    foreach ($l in $lists) {
+                        $b = $l.base
+                        $own = @{}; foreach ($r in $l.new) { $k = "$(Get-PimTemplateRowKey -Base $b -Row $r)".ToLowerInvariant(); if ($k) { $own[$k] = $true } }
+                        $applied.Add(@{ base = $b; snapshot = $l.snap; own = $own })
+                        $pr.snapshots = @($pr.snapshots) + @("$($l.snap.id)")
+                        $pr.added[$b] = @($l.new).Count
+                        Note ("committed {0}: +{1} (snapshot {2})" -f $b, @($l.new).Count, $l.snap.id)
                     }
                     # 4) READ BACK every planned row by its key.
                     $lost = New-Object System.Collections.Generic.List[string]
@@ -265,7 +276,7 @@ try {
             }
         } catch {
             $pr.status = 'error'; $pr.error = "$($_.Exception.Message)"
-            # A pack never lands half: what this pack already wrote is taken out again, newest first. Only its own lines
+            # A pack never lands half: a refused save wrote nothing. When the lines were saved but could not be read back, they are taken out again, newest first. Only its own lines
             # (SAVE-ONLY-OWN-1): the older copy of the list is not put back over what somebody else saved in the meantime.
             for ($x = $applied.Count - 1; $x -ge 0; $x--) {
                 $e = $applied[$x]

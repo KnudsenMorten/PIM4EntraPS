@@ -24,6 +24,7 @@
   review's own state function is used only when it is loaded.
 #>
 Set-StrictMode -Off
+if (-not (Get-Command Resolve-PimOwnerId -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-OwnerIdentity.ps1') }   # TYPED-OWNER-1: an owner is one person
 if (-not (Get-Command Send-PimJobAlertCounted -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-MailCount.ps1') }   # MAIL-COUNT-TRUE-1
 if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
 
@@ -485,7 +486,7 @@ function Invoke-PimAutoExtendReportJob {
     $owners = @{}
     foreach ($r in @(Get-PimSqlRows -ConnectionString $cs -Entity 'PIM-Definitions-Departments')) {
         $n = "$(Get-PimAutoExtendField $r 'Department')".Trim(); if (-not $n) { continue }
-        $list = @("$(Get-PimAutoExtendField $r 'Owners')" -split '[|;,\s]+' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -match '^[^@\s]+@[^@\s]+$' })
+        $list = @(Split-PimOwnerAddresses "$(Get-PimAutoExtendField $r 'Owners')")
         $k = $n.ToLowerInvariant(); if (-not $owners.ContainsKey($k)) { $owners[$k] = @() }; $owners[$k] = @($owners[$k] + $list | Sort-Object -Unique)
     }
     $enc = { param($t) [System.Net.WebUtility]::HtmlEncode("$t") }

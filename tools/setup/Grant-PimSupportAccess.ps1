@@ -30,6 +30,10 @@
                 database (consent none, every open support access closed first), recorded as your withdrawal and read
                 back, so the installation's updater does not give the access again; a new grant with a level ends it.
 
+  -KeepWithdrawal  setup passes it. When you took the support access back on this installation (-Remove), the run changes nothing,
+                says so in one line and ends well (exit 0). When that cannot be read, nothing is changed either (exit 1). Without it, a
+                run with a level is your new consent and gives the access again.
+
   No level adds the Support app to the SQL admin group, puts it in db_owner or db_datareader, grants it VIEW DEFINITION
   or makes it an owner of PIM's app registrations or groups. A re-run on an installation where an earlier version gave
   any of these says so in one line and leaves it as found; -Remove takes it back.
@@ -71,6 +75,8 @@ param(
     [string]$DbUserName = 'invardia-support',
     [string]$AsBuiltJobName = 'caj-pim-asbuilt',
     [switch]$Remove,
+    # setup passes this: where the customer withdrew the support access, nothing is changed
+    [switch]$KeepWithdrawal,
     # --- test seams (tests/Test-PimSupportAccess.ps1) ---
     [scriptblock]$Graph,
     [scriptblock]$Sql,
@@ -205,6 +211,23 @@ function Find-One([string]$Kind, [string]$DisplayName, [string]$Id = '') {
     return $null
 }
 
+# ---- setup only (-KeepWithdrawal): a withdrawal by the customer always wins, and only the customer's new consent ends it. The database is asked
+# before anything is given; the consent step below asks it once more in its own statement.
+$global:PIM_SupportAccessKept = ''   # the guided install reads it: '' | 'withdrawn' | 'unread'
+function Say-SupportWithdrawn {
+    $global:PIM_SupportAccessKept = 'withdrawn'
+    Write-Host "  The customer withdrew the support access on this installation, so nothing was changed. To give it again, run: Grant-PimSupportAccess.ps1 -AppId $AppId -Level $Level -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SqlServer $SqlServer" -ForegroundColor Yellow
+}
+if ($KeepWithdrawal -and -not $Remove) {
+    $kw = Read-PimSupportJitWithdrawn -Sql $Sql
+    if ($kw -eq $true) { Say-SupportWithdrawn; $global:LASTEXITCODE = 0; exit 0 }
+    if ($null -eq $kw -and -not $WhatIfPreference) {
+        $global:PIM_SupportAccessKept = 'unread'
+        Write-Host '  It could not be read whether the customer withdrew the support access on this installation, so nothing was changed. Run setup again when the database answers.' -ForegroundColor Yellow
+        $global:LASTEXITCODE = 1; exit 1
+    }
+}
+
 # ---- the support app's service principal in THIS tenant
 # -AppId is a GUID (ValidatePattern); the service principal is picked CLIENT-side by its appId
 $sp = @(@((& $Graph 'GET' "/servicePrincipals?`$select=id,appId,displayName&`$filter=$([uri]::EscapeDataString("appId eq '$AppId'"))" $null).value) | Where-Object { $_ -and "$($_.appId)" -ieq "$AppId" }) | Select-Object -First 1
@@ -306,7 +329,16 @@ if (-not $Remove) {
             $pre = Invoke-PimSupportSqlUser -Sql $Sql -AppId $AppId -DbUserName $DbUserName -Role $readRole -ReadOnly
             if ("$($pre.userName)".Trim()) { $DbUserName = "$($pre.userName)" }
             elseif ("$($pre.problem)" -ne 'the Support app has no database user') { throw "$($pre.problem)" }   # the database did not answer the read
-            $ji = Invoke-PimSupportJitInstall -Sql $Sql -SupportAppId $AppId -ConsentLevel $consent -UserName $DbUserName -SetBy 'Grant-PimSupportAccess (installation)'
+            $ji = Invoke-PimSupportJitInstall -Sql $Sql -SupportAppId $AppId -ConsentLevel $consent -UserName $DbUserName -SetBy 'Grant-PimSupportAccess (installation)' -KeepWithdrawal:$KeepWithdrawal
+            if ($KeepWithdrawal -and -not $ji.ok) {
+                $kw = Read-PimSupportJitWithdrawn -Sql $Sql
+                if ($kw -eq $true) { Say-SupportWithdrawn; $global:LASTEXITCODE = 0; exit 0 }
+                if ($null -eq $kw) {
+                    $global:PIM_SupportAccessKept = 'unread'
+                    Write-Host "  The support access was not given ($(@($ji.problems) -join '; ')), and it could not be read whether the customer withdrew it on this installation, so nothing more is given. Run setup again when the database answers." -ForegroundColor Yellow
+                    $global:LASTEXITCODE = 1; exit 1
+                }
+            }
             if ($ji.ok) { $script:gsaConsented = $consent }
             $st = Invoke-PimSupportSqlUser -Sql $Sql -AppId $AppId -DbUserName $DbUserName -Role $readRole -ReadOnly
             if ($ji.ok -and $st.ok) {

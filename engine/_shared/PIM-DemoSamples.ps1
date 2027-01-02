@@ -109,7 +109,7 @@ function Get-PimDemoSampleModel {
 
     $deptRows = New-Object System.Collections.Generic.List[object]
     foreach ($d in $departments) {
-        # the owner row: the shape Access > Departments & owners saves (Save-PimManagerDepartments)
+        # the owner row: the shape Reviews & controls > Departments & owners saves (Save-PimManagerDepartments)
         $deptRows.Add((New-PimDemoSampleRow ([ordered]@{ Department = $d.name; Owners = $d.owner; Contact = ''; Notes = "$company sample department" })))
     }
     foreach ($d in $departments) {

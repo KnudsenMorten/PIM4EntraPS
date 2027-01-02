@@ -955,7 +955,7 @@ function Get-PimUpdateNowHeadKind {
 function Get-PimInvardiaCommunityApproval {
     <#
       The version a Community ring approves right now, read the way the nightly Community run reads it (the anonymous channel,
-      the SAME verifier, kind community, this ring) WITHOUT downloading anything: @{ version; reason }. '' = nothing approved
+      the SAME verifier, kind community, this ring) WITHOUT downloading anything: @{ version; reason; busy (Invardia asked to wait); unread (no answer, or an error) }. '' = nothing approved
       / not readable (an Update now signal then starts nothing). Seam -Http { param($Url) }. Never throws.
     #>
     param([scriptblock]$Http, [string]$BaseUrl = '', [AllowEmptyString()][string]$Ring = '', [int]$AppliedSequence = 0,
@@ -965,12 +965,12 @@ function Get-PimInvardiaCommunityApproval {
         if (-not [int]::TryParse("$Ring".Trim(), [ref]$ringN) -or $ringN -notin (Get-PimCommunityChannelRings)) { return @{ version = ''; reason = "no Community ring ('$Ring')" } }
         $p = Invoke-PimInvardiaCommunityPull -Http $Http -BaseUrl $BaseUrl -Ring $ringN
         if ($p.status -eq 204) { return @{ version = ''; reason = 'nothing is released to the Community channel for this ring' } }
-        if ($p.status -ne 200) { return @{ version = ''; reason = "the ring's Community manifest could not be read ($($p.reason))" } }
+        if ($p.status -ne 200) { return @{ version = ''; busy = [bool]$p.busy; unread = $true; reason = "the ring's Community manifest could not be read ($($p.reason))" } }
         $v = Test-PimInvardiaManifest -Response $p.body -TrustedKeys $TrustedKeys -Kind 'community' -AppliedSequence $AppliedSequence -RunningVersion $RunningVersion -Ring $ringN
         if (-not $v.ok) { return @{ version = ''; reason = "the ring's Community manifest was refused ($($v.reason))" } }
         if ($v.hold) { return @{ version = ''; reason = "the ring's Community manifest is held ($($v.reason))" } }
         return @{ version = "$($v.version)"; reason = "the signed Community manifest for ring $ringN" }
-    } catch { return @{ version = ''; reason = "the ring's Community approval could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+    } catch { return @{ version = ''; unread = $true; reason = "the ring's Community approval could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
 }
 
 function Get-PimCommunityContactGate {

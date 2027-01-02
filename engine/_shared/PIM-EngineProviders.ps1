@@ -32,6 +32,7 @@ if (-not (Get-Command Test-PimAdminIsExistingAccount -ErrorAction SilentlyContin
     -not (Get-Command Find-PimExistingAccount -ErrorAction SilentlyContinue)) {
     . (Join-Path $PSScriptRoot 'PIM-AdminExistingAccount.ps1')
 }
+if (-not (Get-Command Resolve-PimOwnerId -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-OwnerIdentity.ps1') }   # TYPED-OWNER-1: an owner is one person
 if (-not (Get-Command Update-PimAdminKnown -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-AdminAccountKnown.ps1') }   # which account it is, and who switched it off
 
 function Get-PimRowProp {
@@ -121,6 +122,74 @@ function Get-PimAdminRowKey {
     $s = "$upn".Trim(); $i = $s.IndexOf('@')
     if ($i -ge 0) { $s = $s.Substring(0, $i) }
     return $s.ToLowerInvariant()
+}
+
+function Get-PimAdminRowAddress {
+    <#
+      ADMIN-FULL-ADDRESS-1. The full address of an administrator line: the address on the line, or the bare name of the line at the admin domain of this
+      company (Get-PimAdminUpnDomain). The look-up of the accounts and the making of one both ask here, so they always mean the same account. The line
+      itself is never changed. '' = the domain is not known, and it is never guessed; why it is not known: $Context['adminsDomain'].why.
+      -Context: the domain is asked for once in a run of the job, and only when a line needs it.
+    #>
+    param([AllowNull()][object]$Row, [AllowNull()][object]$Context)
+    if ($null -eq $Row) { return '' }
+    $name = "$(Get-PimRowProp -Row $Row -Names @('UserPrincipalName','userPrincipalName','UPN','upn'))".Trim()
+    if ($name -match '@') { return $name }
+    if (-not $name) { $name = ("$(Get-PimAdminRowKey -Row $Row)" -split '@')[0] }   # the key of a shared administrator is a whole address
+    if (-not $name) { return '' }
+    $at = if ($null -ne $Context) { $Context['adminsDomain'] } else { $null }
+    if (-not $at) {
+        $at = @{ name = ''; why = '' }
+        if (-not "$($global:DefaultDomainUPN)$($global:PIM_DefaultDomainUPN)".Trim() -and "$($global:PIM_SettingsReadState)" -eq 'failed') { $at.why = 'the settings of PIM Manager could not be read' }   # the domain can be one of them
+        else {
+            $at.name = "$(Get-PimAdminUpnDomain)".Trim()
+            if (-not $at.name) { $at.why = if ("$script:PimDefaultDomainError") { ("$script:PimDefaultDomainError" -split "`n")[0] } else { 'Microsoft named no default domain' } }
+        }
+        if ($null -ne $Context) { $Context['adminsDomain'] = $at }
+    }
+    if (-not $at.name) { return '' }
+    return "$name@$($at.name)"
+}
+
+function Test-PimAdminAddressCompleted {
+    # ADMIN-FULL-ADDRESS-1. Is the account of this line known only because the address of its bare name was completed? Not when the name starts or ends
+    # like an admin name of this company: then the Admins job reads the account by itself. For those who did not read the accounts (the passes, a request).
+    param([Parameter(Mandatory)][object]$Row, [Parameter(Mandatory)][AllowEmptyString()][string]$Upn)
+    if ("$(Get-PimRowProp -Row $Row -Names @('UserPrincipalName','userPrincipalName','UPN','upn'))" -match '@') { return $false }
+    $pre = @(Get-PimAdminAccountPrefixes); $suf = @(Get-PimAdminAccountSuffixes)
+    try { $pre += @(Get-PimAdminAccountPrefixes -NamingConventions (Get-PimShippedNamingConventions)) } catch { Write-Verbose "shipped admin names: $($_.Exception.Message)" }
+    return ((Test-PimAdminAccountNameIsPims -Upn $Upn -Prefixes $pre -Suffixes $suf -NamingGiven) -ne $true)
+}
+
+function Get-PimAdminPassOrigin {
+    <#
+      PASS-ONLY-FOR-OURS-1. May PIM Manager make the first pass of this account by itself? Only when it is written down, or in the history, that it made
+      the account. The decision is the one of the Admins job (Get-PimAdminAccountOrigin); the name of an account is enough to manage it, and not for this.
+      Nor when more than one line means the account ($Context['adminTapLines'], Select-PimAdminSameAccountLines), or the account that was written down has another id than this one.
+      -Id: the account the pass would be for. Returns @{ how; text; upn }: text = '' (yes, for the account with the address upn), or the one plain line that says why not and what to do.
+    #>
+    param([Parameter(Mandatory)][object]$Row, [Parameter(Mandatory)][string]$Id, [AllowNull()][object]$Context)
+    $upn = Get-PimAdminRowAddress -Row $Row -Context $Context
+    $bare = "$(Get-PimRowProp -Row $Row -Names @('UserPrincipalName'))" -notmatch '@'
+    if ($bare) {   # the address of the account that was found: it can be in an earlier admin domain
+        $u = @($Global:Users_All_ID) | Where-Object { $_ -and "$($_.Id)" -ieq $Id } | Select-Object -First 1
+        if ($u -and "$($u.UserPrincipalName)".Trim()) { $upn = "$($u.UserPrincipalName)".Trim() }
+    }
+    if (@(Select-PimAdminSameAccountLines -Rows @($Context['adminTapLines']) -Name "$(Get-PimRowProp -Row $Row -Names @('UserPrincipalName','UserName','Username'))").Count -gt 1) { return @{ how = 'several'; text = 'more than one line has this account, so no pass is made by itself. Keep one line, or write the full address on each line' } }
+    $made = Get-PimAdminLifecycleStore -Name 'AdminAccountsCreatedByPim'; $e = if ($made.ok -and $upn) { $made.map[$upn.ToLowerInvariant()] }
+    $o = if (-not $upn) { @{ how = 'not-known'; why = "the domain of its address could not be read: $($Context['adminsDomain'].why)" } }
+        elseif (-not $made.ok -or "$($global:PIM_SettingsReadState)" -eq 'failed') { @{ how = 'not-known'; why = "the list of the accounts PIM Manager made could not be read $(if ($made.reason) { "($($made.reason))" })".Trim() } }
+        elseif ($e -and "$($e.id)".Trim() -and "$($e.id)".Trim() -ine $Id -and "$($e.notOurs)" -ine 'True') { @{ how = 'other' } }   # the account of that note is another one
+        else { Get-PimAdminAccountOrigin -Row $Row -Upn $upn -CreatedByPim $made.map -Completed:(Test-PimAdminAddressCompleted -Row $Row -Upn $upn) -NotByName }
+    if ($o.how -in 'made', 'history') { return @{ how = $o.how; text = ''; upn = $upn } }
+    if ($o.how -ne 'not-known' -and (Get-PimNewObjectRegistry).ContainsKey($Id.ToLowerInvariant())) { $o = @{ how = 'not-known'; why = 'the account was made in this run, and that could not be written down' } }
+    $text = switch ($o.how) {
+        'not-known' { "no first pass was made: it is not known whether PIM Manager made this account ($($o.why)). It is tried again at the next run" }
+        'not-ours' { "no first pass is made: PIM Manager did not make this account. Does this person need a pass? Make it on Microsoft's own page for this user: Microsoft Entra admin center > Users > the user > Authentication methods" }
+        { $bare -and $_ -notin 'not-known', 'not-ours' } { "no first pass is made by itself: it is not written down that PIM Manager made this account. $((Get-PimAdminNoAddressPassText).TrimEnd('.'))"; break }
+        default { 'no first pass is made by itself: it is not written down that PIM Manager made this account. Does this person need a pass? Order it with Reset TAP on the page Accounts & TAP, and commit it. A SuperAdmin has to do one of the two' }
+    }
+    return @{ how = $o.how; text = $text }
 }
 
 function Get-PimAdminRightKey {
@@ -331,7 +400,7 @@ function Invoke-PimAdminDeferredDeletes {
     # ADMIN-DELETE-ORDER: carry out the account deletes the Admins scope held in $Context['adminDeleteDeferred'], once
     # AdminMembers has run (or at the end of the run when it did not). Each goes through the SAME guarded delete
     # (Remove-PimAdminAccountApproved: the pin, the breaker, break-glass, the per-run limit). Returns ONE outcome per held
-    # item -- { item; key; outcome = applied | reported | failed; error } -- and Add-PimAdminHeldDeleteResults (PIM-EngineCore)
+    # item -- { item; key; outcome = applied | reported | failed; error; reason = why it was not deleted } -- and Add-PimAdminHeldDeleteResults (PIM-EngineCore)
     # records them in the Admins scope's own result exactly as the scope records an item: applied counts as applied, a
     # failure is an Admins item failure (classified, counted, in EngineItemFailures, in the change audit). A failed delete
     # leaves its pin 'failed', which Get-PimAdminDeletePinDecision acts on again for the SAME object id on the next run; a
@@ -351,15 +420,15 @@ function Invoke-PimAdminDeferredDeletes {
         $k = "$($it.key)"
         if ($adHold.ContainsKey($k.Trim().ToLowerInvariant())) {
             Write-Host ("    [!] {0}: NOT deleted -- last Global Administrator guard: {1}" -f $k, $adHold[$k.Trim().ToLowerInvariant()]) -ForegroundColor Yellow
-            [pscustomobject]@{ item = $it; key = $k; outcome = 'reported'; error = '' }
+            [pscustomobject]@{ item = $it; key = $k; outcome = 'reported'; error = ''; reason = "NOT deleted -- last Global Administrator guard: $($adHold[$k.Trim().ToLowerInvariant()])" }
             continue
         }
         try {
             $r = @(Remove-PimAdminAccountApproved -Item $it -Context $Context)
             # the scope's own rule (BUG-35a): an object carrying pimApplied = $false is "reported only", anything else applied
-            $rep = $false
-            foreach ($o in $r) { if ($null -ne $o -and $o.PSObject -and ($o.PSObject.Properties.Name -contains 'pimApplied') -and (-not $o.pimApplied)) { $rep = $true } }
-            [pscustomobject]@{ item = $it; key = $k; outcome = $(if ($rep) { 'reported' } else { 'applied' }); error = '' }
+            $rep = $false; $whyNot = ''
+            foreach ($o in $r) { if ($null -ne $o -and $o.PSObject -and ($o.PSObject.Properties.Name -contains 'pimApplied') -and (-not $o.pimApplied)) { $rep = $true; $whyNot = "$($o.reason)" } }
+            [pscustomobject]@{ item = $it; key = $k; outcome = $(if ($rep) { 'reported' } else { 'applied' }); error = ''; reason = $whyNot }
         }
         catch {
             $m = "$($_.Exception.Message)"
@@ -367,6 +436,22 @@ function Invoke-PimAdminDeferredDeletes {
         }
     }) } finally { if (Get-Command Exit-PimLastGaLock -ErrorAction SilentlyContinue) { Exit-PimLastGaLock -Context $Context } }
     return $results
+}
+function Get-PimAdminDeleteEmergencyStop {
+    # EMERGENCY-DELETE-1: the last look before every account delete (the early one, the one after the membership removals, a central one), whether the
+    # account is on or off: is it an emergency account? The list is read again here. $null = no; else { code; text }, why it is not deleted:
+    # named = the order is closed; unread and not-asked = the order stays open and the next run looks again.
+    # While no emergency account is named, only an account that was asked about in this run is deleted (Get-PimAdminsUnnamedHolds).
+    # The same look right before an account is switched off and before a leaver loses something: -Asked is then the note of who was asked about, -Never
+    # what the answer says of an emergency account. One question per write.
+    param([Parameter(Mandatory)][object]$Live, [Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][hashtable]$Context, [string]$Asked = 'adminsUnnamedAsked', [string]$Never = 'is never deleted')
+    $no = { param($c, $t) [pscustomobject]@{ code = $c; text = $t } }
+    if (-not (Get-Command Get-PimBreakGlassAccountStatus -ErrorAction SilentlyContinue) -or -not (Get-Command Test-PimRowIsBreakGlass -ErrorAction SilentlyContinue)) { return (& $no 'unread' 'the emergency accounts could not be checked in this run (PIM-BreakGlassAccounts.ps1 is not loaded)') }
+    $list = Get-PimBreakGlassAccountStatus -NoCache
+    if ($list.storeConfigured -and -not $list.readable) { return (& $no 'unread' "the list of emergency accounts could not be used, so it is not known whether this is one ($($list.why)); the next run looks again") }
+    if (Test-PimRowIsBreakGlass -Row $Live -Identifiers @($list.protected)) { return (& $no 'named' "it is an emergency account, and that $Never") }
+    if ("$($list.listState)" -eq 'empty' -and -not ($Context[$Asked] -is [hashtable] -and $Context[$Asked].ContainsKey($Key))) { return (& $no 'not-asked' 'no emergency account is named, and it was not looked up in this run whether this person is Global Administrator; the next run looks') }
+    return $null
 }
 function Remove-PimAdminAccountApproved {
     <#
@@ -415,9 +500,18 @@ function Remove-PimAdminAccountApproved {
     }
     $st = $Context['adminsDisable']
     if (-not $st) { return (& $refuse 'no circuit-breaker decision was made for this pass (fail closed)') }
+    $emergency = Get-PimAdminDeleteEmergencyStop -Live $l -Key $key -Context $Context
+    if ($emergency) {
+        $why = "$($emergency.text)"
+        if ($emergency.code -eq 'named') {   # closed for good: it does not act later, when somebody takes the account off the list
+            try { Set-PimAdminDeletePinState -Id "$($pd.pin.id)" -Status 'closed' -ObjectId $uid -Note $why; $why += '. The order is closed; deleting it needs a new order' }
+            catch { $why += ". The order could not be closed ($($_.Exception.Message)); the next run tries it again" }
+        }
+        return (& $refuse $why | Add-Member -NotePropertyName emergency -NotePropertyValue "$($emergency.code)" -PassThru)
+    }
     if (@($st.breakGlass) -contains $key) { return (& $refuse 'BREAK-GLASS account -- never deleted') }
     if ($st.unauthorized -is [hashtable] -and $st.unauthorized.ContainsKey($key)) { return (& $refuse "MSP status change NOT authorised: $($st.unauthorized[$key])") }
-    if ($st.PSObject.Properties['lastGlobalAdmin'] -and $st.lastGlobalAdmin -is [hashtable] -and $st.lastGlobalAdmin.ContainsKey($key)) { return (& $refuse "last Global Administrator guard: $($st.lastGlobalAdmin[$key])") }
+    if ($st.PSObject.Properties['lastGlobalAdmin'] -and $st.lastGlobalAdmin -is [hashtable] -and $st.lastGlobalAdmin.ContainsKey($key)) { return (& $refuse "$($st.lastGlobalAdmin[$key])") }
     if ($st.PSObject.Properties['lastSuperAdmin'] -and $st.lastSuperAdmin -is [hashtable] -and $st.lastSuperAdmin.ContainsKey($key)) { return (& $refuse "$($st.lastSuperAdmin[$key])") }
     if ((Test-PimAdminValueTrue $l.accountEnabled) -and (-not $st.decision -or -not $st.decision.allowed)) {
         $tr = if ($st.decision) { "$($st.decision.tripped)" } else { 'no-decision' }
@@ -620,22 +714,22 @@ function Set-PimAdminSharedOrigin {
       LEAVER-NOT-OURS-1. A shared administrator who is fetched here for the first time, whose account is there already while PIM Manager did not write
       down that it made one: written down as not ours, in the same list as the accounts PIM Manager made ('AdminAccountsCreatedByPim', notOurs).
       -Live: the accounts read in this run. Returns @{ map = the list to judge by; unknown = @{ UPN -> why } }: not read or not saved = not guessed,
-      nothing is done with that account in this run. -PlanOnly writes nothing.
+      nothing is done with that account in this run. -PlanOnly writes nothing. -Context: for Get-PimAdminRowAddress.
     #>
-    param([object[]]$Rows = @(), [object[]]$Live = @(), [switch]$PlanOnly)
+    param([object[]]$Rows = @(), [object[]]$Live = @(), [switch]$PlanOnly, [AllowNull()][object]$Context)
     $s = Get-PimAdminLifecycleStore -Name 'AdminAccountsCreatedByPim'
     $ok = [bool]($s.ok -and "$($global:PIM_SettingsReadState)" -ne 'failed')
     $map = if ($ok -and $s.map -is [hashtable]) { $s.map } else { @{} }
     $here = @{}; foreach ($l in @($Live)) { $lu = "$($l.userPrincipalName)".Trim().ToLowerInvariant(); if ($lu) { $here[$lu] = "$($l.id)" } }
     $open = @(foreach ($r in @($Rows)) {
-            $u = if ($r) { "$(Get-PimRowProp -Row $r -Names @('UserPrincipalName','userPrincipalName','UPN','upn'))".Trim().ToLowerInvariant() } else { '' }
+            $u = if ($r -and (Test-PimAdminRowIsCentral -Row $r)) { (Get-PimAdminRowAddress -Row $r -Context $Context).ToLowerInvariant() } else { '' }
             if ($u -and $here.ContainsKey($u) -and (Get-PimAdminSharedOrigin -Row $r -Upn $u -CreatedByPim $map) -eq 'unknown') { $u }
         })
     # SAME-NAME-1: an account PIM Manager made for a shared administrator before that was written down
     $new = 0
     foreach ($r in @($Rows)) {
         if ($null -eq $r -or -not (Test-PimAdminRowIsCentral -Row $r)) { continue }
-        $u = "$(Get-PimRowProp -Row $r -Names @('UserPrincipalName','userPrincipalName','UPN','upn'))".Trim().ToLowerInvariant(); $n = "$(Get-PimRowProp -Row $r -Names @('UserName','Username'))".Trim().ToLowerInvariant(); $e = $map[$u]
+        $u = (Get-PimAdminRowAddress -Row $r -Context $Context).ToLowerInvariant(); $n = "$(Get-PimRowProp -Row $r -Names @('UserName','Username'))".Trim().ToLowerInvariant(); $e = $map[$u]
         if ($u -and $n -and $e -is [hashtable] -and $here[$u] -and "$($e['id'])" -ieq $here[$u] -and "$($e['notOurs'])" -ine 'True' -and "$($e['shared'])" -cne $n) { $e['shared'] = $n; $new++ }
     }
     if ($new -and $ok -and -not $PlanOnly) { [void](Save-PimAdminLifecycleStore -Name 'AdminAccountsCreatedByPim' -Map $map) }   # not saved = the next run
@@ -824,6 +918,32 @@ function Test-PimAdminStatusChangeAuthorized {
     return [pscustomobject]@{ authorized = $true; applies = $true; reason = 'StatusChangeCode verified against Key Vault' }
 }
 
+function Get-PimAdminsUnnamedHolds {
+    # EMERGENCY-UNNAMED-1. Of the accounts this pass would switch off or delete (also one that is off already and that somebody chose to delete): those
+    # that wait because they are a standing Global Administrator and no emergency account is named. Key -> why. Who holds the role not readable = nobody
+    # here: the last-Global-Administrator guard then holds all of them, as always.
+    param([object[]]$Rows = @(), [hashtable]$LiveByKey, [hashtable]$Candidates, [hashtable]$Actions, [Parameter(Mandatory)][hashtable]$Context)
+    $u = @(foreach ($k in @($Candidates.Keys)) { $l = $LiveByKey[$k]; if ($l -and "$($l.id)".Trim()) { [pscustomobject]@{ key = "$k"; userId = "$($l.id)".Trim(); action = $Actions[$k] } } })
+    $pins = $null; $pinsAsked = $false
+    foreach ($d in $Rows) {
+        if ((Get-PimRowProp -Row $d -Names @('AccountStatus')).Trim() -ine 'Deleted' -or (Test-PimAdminIsExistingAccount -Row $d) -or -not (Get-Command Get-PimAdminDeletePinDecision -ErrorAction SilentlyContinue)) { continue }
+        $k = Get-PimAdminRowKey -Row $d; $l = if ($k) { $LiveByKey[$k] }
+        if (-not $l -or $Candidates.ContainsKey($k) -or (Test-PimAdminValueTrue $l.accountEnabled)) { continue }
+        if (-not $pinsAsked) { $pinsAsked = $true; $pins = Get-PimAdminDeletePins }   # never inside @( ): the list comes back as one object. $null = not read: then all of them are asked about
+        $src = if ((Get-Command Test-PimAdminRowIsCentral -ErrorAction SilentlyContinue) -and (Test-PimAdminRowIsCentral -Row $d)) { 'central' } else { 'local' }
+        if ($null -eq $pins -or (Get-PimAdminDeletePinDecision -Pins $pins -Key $k -LiveObjectId "$($l.id)" -Source $src).act) { $u += [pscustomobject]@{ key = "$k"; userId = "$($l.id)".Trim(); action = 'delete' } }
+    }
+    $out = @{}; $asked = @{}; foreach ($x in $u) { $asked[$x.key.Trim().ToLowerInvariant()] = $true }; $Context['adminsUnnamedAsked'] = $asked
+    try {
+        $read = if ($u.Count) { Read-PimLastGaHolders -State (Get-PimLastGaState -Context $Context) } else { [pscustomobject]@{ ok = $true; standing = @(); notRead = $true } }
+        # a deletion of an account that is off is asked about nowhere else, so it waits here
+        if (-not $read.ok) { foreach ($x in $u) { if ($x.action -eq 'delete') { $out[$x.key.Trim().ToLowerInvariant()] = "who holds Global Administrator could not be read ($($read.error)); the next run looks again" } } }
+        $h = Get-PimUnnamedHolds -Scope 'Admins' -Users $u -Read $read -Context $Context -RunKind 'admins-disable' -Part:([bool]"$($Context['__pimOnlySwitchOff'])") -NoRecord:([bool]$Context['__pimWhatIf'])
+        foreach ($k in @($h.Keys)) { $out[$k] = Get-PimUnnamedWhy }
+    } catch { foreach ($x in $u) { $out[$x.key.Trim().ToLowerInvariant()] = "it could not be checked whether this is the emergency account ($($_.Exception.Message)); the next run looks again" } }
+    return $out
+}
+
 function Update-PimAdminsDisableDecision {
     # #1. Decide the EXPLICIT disables of one Admins pass ONCE, before any handler runs, through the
     # account-disable circuit breaker (PIM-DisableGuard.ps1). Handlers only READ this decision.
@@ -861,6 +981,17 @@ function Update-PimAdminsDisableDecision {
         } elseif ($dec.desiredEnabled -eq $true -and -not $on -and -not $dec.mayEnable) {
             [void]$leftOff.Add("$($l.userPrincipalName)")
         }
+    }
+    # EMERGENCY-UNNAMED-1: while no emergency account is named, a standing Global Administrator waits. Before the limit below, so it never counts there.
+    # Whether one is named can't be read: everybody who would be switched off waits in this step.
+    $unnamed = @{}; $__unState = if (Get-Command Test-PimEmergencyUnnamed -ErrorAction SilentlyContinue) { Get-PimEmergencyUnnamedState -Context $Context -Step 'Admins' } else { 'none' }
+    if ($__unState -eq 'unknown' -and $cand.Count) {
+        foreach ($__k in @($cand.Keys)) { $unnamed["$__k"] = Get-PimUnnamedUnknownWhy; $cand.Remove($__k) }
+        Add-PimUnnamedUnknownLine -Context $Context -Scope 'Admins'
+    }
+    if ($__unState -eq 'empty') {
+        $unnamed = Get-PimAdminsUnnamedHolds -Rows $all -LiveByKey $liveByKey -Candidates $cand -Actions $candAct -Context $Context
+        foreach ($__k in @($unnamed.Keys)) { $cand.Remove($__k) }
     }
     $decision = $null
     if ($cand.Count -gt 0) {
@@ -915,12 +1046,12 @@ function Update-PimAdminsDisableDecision {
     # Operations > Guards) -- only those accounts; every other disable goes ahead. Fail closed when the holders cannot be read.
     # Asked for the whole list whatever the limit above says: both holds then stand beside each other, each with its own release. Asked also when
     # there is nobody to disable: then an earlier hold leaves the Guards page.
-    $lastGa = @{}
+    $lastGa = @{}; foreach ($__k in @($unnamed.Keys)) { $lastGa["$__k"] = $unnamed[$__k] }
     $__du = @(if ($cand.Count -gt 0) { @($cand.Keys) | ForEach-Object { $lu = $liveByKey["$_"]; if ($lu -and "$($lu.id)".Trim()) { [pscustomobject]@{ key = "$_"; userId = "$($lu.id)".Trim(); action = $candAct["$_"] } } } })
     if (Get-Command Invoke-PimLastGlobalAdminGuard -ErrorAction SilentlyContinue) {
         $__pt = if ("$($Context['__pimOnlySwitchOff'])") { @{ Partial = $true } } else { @{} }   # ADMINS-GO-ON-1: only a part of the accounts was looked at
-        $__lg = Invoke-PimLastGlobalAdminGuard -Scope 'Admins' -DisableUsers $__du -Context $Context -RunKind 'admins-disable' @__pt -WhatIf:([bool]$Context['__pimWhatIf']) -CanRelease ([bool](Get-Command Invoke-PimGuardHoldOrRelease -ErrorAction SilentlyContinue))
-        if ($__lg.blocked) { foreach ($__k in @($__lg.heldKeys)) { $lastGa["$__k"] = "$($__lg.reason)" } }
+        $__lg = Invoke-PimLastGlobalAdminGuard -Scope 'Admins' -DisableUsers $__du -Context $Context -RunKind 'admins-disable' @__pt -WhatIf:([bool]$Context['__pimWhatIf']) -CanRelease ([bool](Get-Command Invoke-PimGuardHoldOrRelease -ErrorAction SilentlyContinue) -and $__unState -ne 'unknown')   # not known who waits: what Guards shows stays as it is
+        if ($__lg.blocked) { foreach ($__k in @($__lg.heldKeys)) { $lastGa["$__k"] = $(if ($__lg.why -is [hashtable] -and $__lg.why["$__k"]) { "$($__lg.why["$__k"])" } else { "last Global Administrator guard: $($__lg.reason)" }) } }
         # the limit holds them all: nobody is disabled, so they count as still there for the later scopes
         if (-not ($decision -and $decision.allowed)) { Remove-PimLastGaPlanned -Context $Context -Scope 'Admins' -Keys @($cand.Keys | ForEach-Object { "$_" }) }
     } else { foreach ($__x in $__du) { $lastGa["$($__x.key)"] = 'the administrator check (PIM-LastPrivileged.ps1) is not loaded' } }
@@ -931,7 +1062,7 @@ function Update-PimAdminsDisableDecision {
         if ($lastSa.Count) { Remove-PimLastGaPlanned -Context $Context -Scope 'Admins' -Keys @($lastSa.Keys) }
     }
     # §96.6: nothing left to disable = nothing held any more (a stale hold must not be offered for release)
-    if ($cand.Count -eq 0 -and -not $Context['__pimWhatIf'] -and -not $Context['__pimOnlySwitchOff'] -and (Get-Command Clear-PimGuardHold -ErrorAction SilentlyContinue)) { [void](Clear-PimGuardHold -GuardId 'engine.disable-guard' -Scope 'Admins') }
+    if ($cand.Count -eq 0 -and $__unState -ne 'unknown' -and -not $Context['__pimWhatIf'] -and -not $Context['__pimOnlySwitchOff'] -and (Get-Command Clear-PimGuardHold -ErrorAction SilentlyContinue)) { [void](Clear-PimGuardHold -GuardId 'engine.disable-guard' -Scope 'Admins') }
     if ($bgHit.Count) { Write-Host ("    [admins] BREAK-GLASS never disabled, whatever its row says: {0}" -f ($bgHit -join ', ')) -ForegroundColor Yellow }
     if ($leftOff.Count) { Write-Host ("    [admins] {0} account(s) are DISABLED in the tenant and their AccountStatus is not explicitly 'Enabled' -- left disabled (set AccountStatus=Enabled to re-enable): {1}" -f $leftOff.Count, ($leftOff -join ', ')) -ForegroundColor DarkYellow }
     $Context['adminsDisable'] = [pscustomobject]@{ candidates = $cand; decision = $decision; unauthorized = $unauth; breakGlass = $bgHit.ToArray(); lastGlobalAdmin = $lastGa; lastSuperAdmin = $lastSa }
@@ -1303,12 +1434,17 @@ function New-PimAdminsProvider {
             # exactly what must not happen.
             # 🔑 This is a TARGETED read of named users (one lookup each), never a widening of the
             # filter: it cannot admit an account no row asks for, so the BUG-12 property holds.
-            $desiredUpns = New-Object System.Collections.Generic.List[string]
+            # ADMIN-FULL-ADDRESS-1: a line with only a name is looked up too, at the address its account would be made at (below, after the full ones).
+            $desiredUpns = New-Object System.Collections.Generic.List[string]; $__bare = New-Object System.Collections.Generic.List[object]
+            [void]$ctx.Remove('adminsDomain')
             foreach ($d in @($ctx['adminsDesiredAll'])) {
                 if ($null -eq $d) { continue }
                 $u = "$(Get-PimRowProp -Row $d -Names @('UserPrincipalName','userPrincipalName','UPN','upn'))".Trim()
-                if (-not $u) { continue }
-                if ($u.IndexOf('@') -lt 0) { continue }          # a bare name cannot be read by UPN
+                if ($u.IndexOf('@') -lt 0) {
+                    # nothing is ever made in Entra for an on-premises line or an existing account, so their address is not completed
+                    if (-not (Test-PimAdminIsExistingAccount -Row $d) -and -not (Test-PimAdminIsAdOnly -Row $d)) { [void]$__bare.Add($d) }
+                    continue
+                }
                 if (-not $desiredUpns.Contains($u)) { [void]$desiredUpns.Add($u) }
             }
             $addedByRow = New-Object System.Collections.Generic.List[string]
@@ -1346,17 +1482,34 @@ function New-PimAdminsProvider {
                 Write-Host ("    [admins] existing account(s) (office user) read by exact UPN: {0} found{1} -- PIM manages their delegations only" -f $__exFound.Count, $(if ($__exMissing.Count) { "; NOT found (never created by PIM): " + (($__exMissing | Select-Object -First 8) -join ', ') } else { '' })) -ForegroundColor DarkGray
             }
             $__exRead = @{}; foreach ($__x in $__exFound) { $__exRead[$__x.ToLowerInvariant()] = $true }; foreach ($__x in $__exMissing) { $__exRead[$__x.ToLowerInvariant()] = $true }; foreach ($__x in @($__exUnread.Keys)) { $__exRead[$__x] = $true }
-            foreach ($u in $desiredUpns) {
-                if ($liveUpnSeen.ContainsKey($u.ToLowerInvariant())) { continue }
-                if ($__exRead.ContainsKey($u.ToLowerInvariant())) { continue }   # an existing account: read once above, by its exact UPN
+            $__lookUp = {
+                param($u)
+                if ($liveUpnSeen.ContainsKey($u.ToLowerInvariant())) { return }
+                if ($__exRead.ContainsKey($u.ToLowerInvariant())) { return }   # an existing account: read once above, by its exact UPN
                 $one = $null
                 try { $one = Invoke-PimGraph -Path ("/users/{0}?`$select=id,userPrincipalName,displayName,accountEnabled,givenName,surname,jobTitle,usageLocation,companyName,passwordPolicies,onPremisesSyncEnabled" -f [uri]::EscapeDataString($u)) } catch { $one = $null; if (Test-PimAdminSeenGone $_) { [void]$__gone.Add($u) } else { $__unreadUpn[$u] = ("$($_.Exception.Message)" -split "`n")[0] } }
                 if (-not $__gone.Contains($u) -and -not $__unreadUpn.ContainsKey($u)) { $__of = Get-PimRestObjectFault -Answer $one; if ($__of) { $__unreadUpn[$u] = $__of } }
-                if ($null -eq $one -or -not "$($one.id)".Trim()) { continue }   # not created yet -- the create path owns that (an unread one: it is not made)
+                if ($null -eq $one -or -not "$($one.id)".Trim()) { return }   # not created yet -- the create path owns that (an unread one: it is not made)
                 $k = "$($one.id)"
                 if ($k -and -not $seen.ContainsKey($k)) {
                     $seen[$k] = $true; [void]$rows.Add($one); [void]$addedByRow.Add($u)
                     $nu = "$($one.userPrincipalName)".Trim().ToLowerInvariant(); if ($nu) { $liveUpnSeen[$nu] = $true }
+                }
+            }
+            foreach ($u in $desiredUpns) { & $__lookUp $u }
+            # ADMIN-FULL-ADDRESS-1: the lines with only a name. An own line whose name an account here has already (also in an earlier domain of the
+            # company) is compared by that name, as always: nothing is looked up for it and nothing is made.
+            $__completed = @{}; $__noAddress = New-Object System.Collections.Generic.List[object]
+            if ($__bare.Count) {
+                $__names = @{}; foreach ($__x in @($liveUpnSeen.Keys)) { if (-not ($global:PIM_SharedAdminUpns -is [hashtable] -and $global:PIM_SharedAdminUpns.ContainsKey($__x))) { $__names[($__x -split '@')[0]] = $true } }
+                foreach ($d in $__bare) {
+                    $__k = Get-PimAdminRowKey -Row $d; if (-not $__k) { continue }
+                    if (-not (Test-PimAdminRowIsCentral -Row $d) -and $__names.ContainsKey($__k)) { continue }
+                    $u = Get-PimAdminRowAddress -Row $d -Context $ctx
+                    if (-not $u) { [void]$__noAddress.Add($d); continue }
+                    if ($desiredUpns -contains $u) { continue }   # another line names this very address: looked up above
+                    $__completed[$u.ToLowerInvariant()] = $d; [void]$desiredUpns.Add($u)
+                    & $__lookUp $u
                 }
             }
             Set-PimAdminAddressMatch -Desired @($ctx['adminsDesiredAll']) -Live $rows.ToArray() -Unread $__unreadUpn   # SAME-NAME-1
@@ -1364,6 +1517,11 @@ function New-PimAdminsProvider {
             foreach ($__x in @($__unreadUpn.Keys)) {
                 $ctx['adminsUnread'][(Get-PimAdminRowKey -Row ([pscustomobject]@{ UserPrincipalName = $__x }))] = "${__x}: $($__unreadUpn[$__x])"
                 Write-Warning "    [admins] ${__x}: it could not be read whether this account is there ($($__unreadUpn[$__x])). Nothing is made or changed for it in this run; it is tried again at the next run."
+            }
+            foreach ($d in $__noAddress) {   # no address = not known whether the account is there
+                $__x = "$(Get-PimRowProp -Row $d -Names @('UserPrincipalName','UserName','Username'))".Trim(); $__why = "the domain of the address of $__x could not be read: $($ctx['adminsDomain'].why)"
+                $ctx['adminsUnread'][(Get-PimAdminRowKey -Row $d)] = $__why
+                Write-Warning "    [admins] ${__x}: $__why. Nothing is made or changed for it in this run; it is tried again at the next run."
             }
             # ADMIN-SEEN-1: every account read above, for the Admin accounts page. Not found = Microsoft said so; a look-up that
             # failed says nothing, and the older reading stays.
@@ -1373,22 +1531,46 @@ function New-PimAdminsProvider {
             # it created is NOT PIM's: it is taken out of LIVE (so it is never PATCHed, enabled, disabled or deleted) and its
             # row's create is refused with one plain line (ApplyCreate, ctx 'adminsForeign'). To give such a person
             # delegations, the row is marked AdminType=existing-account.
-            $__foreign = @{}; $ctx['adminsNotKnown'] = @{}
+            $__foreign = @{}; $ctx['adminsNotKnown'] = @{}; $ctx['adminsNoAddress'] = @{}; $__kn = $null
+            $__noAddrLive = @($__noAddress.ToArray())   # not known whether those accounts are there: their line is not finished
+            # a shared line of which the domain is not known, and an account has its name: that account is left alone in this run
+            foreach ($d in $__noAddress) { if (Test-PimAdminRowIsCentral -Row $d) { $__k = Get-PimAdminRowKey -Row $d; $__foreign[$__k] = $__k } }
             # LEAVER-NOT-OURS-1: a shared administrator is asked about whatever the name is, because it can look like one of this company's own
-            $__shared = @($ctx['adminsDesiredAll'] | Where-Object { $null -ne $_ -and (Test-PimAdminRowIsCentral -Row $_) } | ForEach-Object { "$(Get-PimRowProp -Row $_ -Names @('UserPrincipalName'))".Trim() } | Where-Object { $_ -and $liveUpnSeen.ContainsKey($_.ToLowerInvariant()) })
+            $__shared = @($ctx['adminsDesiredAll'] | Where-Object { $null -ne $_ -and (Test-PimAdminRowIsCentral -Row $_) } | ForEach-Object { Get-PimAdminRowAddress -Row $_ -Context $ctx } | Where-Object { $_ -and $liveUpnSeen.ContainsKey($_.ToLowerInvariant()) })
             if (($addedByRow.Count -or $__shared.Count) -and (Get-Command Test-PimAdminRowAccountIsForeign -ErrorAction SilentlyContinue)) {
-                $__origin = Set-PimAdminSharedOrigin -Rows @($ctx['adminsDesiredAll']) -Live $rows.ToArray() -PlanOnly:([bool]$ctx['__pimWhatIf'])
+                $__origin = Set-PimAdminSharedOrigin -Rows @($ctx['adminsDesiredAll']) -Live $rows.ToArray() -PlanOnly:([bool]$ctx['__pimWhatIf']) -Context $ctx
                 $__created = $__origin.map
                 $__rowByUpn = @{}
                 foreach ($d in @($ctx['adminsDesiredAll'])) { if ($null -eq $d) { continue }; $__du = "$(Get-PimRowProp -Row $d -Names @('UserPrincipalName','userPrincipalName','UPN','upn'))".Trim().ToLowerInvariant(); if ($__du -and -not $__rowByUpn.ContainsKey($__du)) { $__rowByUpn[$__du] = $d } }
+                foreach ($__du in @($__completed.Keys)) { if (-not $__rowByUpn.ContainsKey($__du)) { $__rowByUpn[$__du] = $__completed[$__du] } }
                 foreach ($u in @(@($addedByRow.ToArray()) + $__shared | Sort-Object -Unique)) {
                     $__d = $__rowByUpn["$u".Trim().ToLowerInvariant()]
                     if ($null -eq $__d) { continue }
-                    if (Test-PimAdminRowAccountIsForeign -Row $__d -Upn $u -CreatedByPim $__created) {
+                    # ADMIN-FULL-ADDRESS-1: found only because the address of a bare name was completed: it is ours only when it is written down that
+                    # PIM Manager made it. Its name is never enough here.
+                    $__byAddress = $__completed.ContainsKey($u.ToLowerInvariant()) -and $addedByRow.Contains($u)
+                    $__how = Get-PimAdminAccountOrigin -Row $__d -Upn $u -CreatedByPim $__created -Completed:$__byAddress
+                    $__unsure = if ($__byAddress -and $__how.how -eq 'not-known') { $__how.why } else { '' }
+                    if ($__how.how -in 'not-ours', 'not-known') {
                         $__k = Get-PimAdminRowKey -Row ([pscustomobject]@{ UserPrincipalName = $u }); $__foreign[$__k] = $u
-                        $__nk = "$($__origin.unknown["$u".Trim().ToLowerInvariant()])"
+                        if ($__completed.ContainsKey($u.ToLowerInvariant())) { $__noAddrLive += $__d }   # the account is there, also for a line that says Removed or Deleted
+                        $__nk = "$($__origin.unknown["$u".Trim().ToLowerInvariant()])"; if (-not $__nk) { $__nk = $__unsure }
                         if ($__nk) { $ctx['adminsNotKnown'][$__k] = $__nk; Write-Warning "    [admins] ${u}: $__nk. Nothing is changed on this account in this run; it is tried again at the next run." }
                         else { Write-Host ("    [admins] {0}" -f (Get-PimAdminForeignAccountText -Upn $u -Shared:(Test-PimAdminRowIsCentral -Row $__d))) -ForegroundColor DarkYellow }
+                    } elseif ($__byAddress -and ($__offs = @($__bare | Where-Object { -not (Test-PimAdminRowIsCentral -Row $_) -and (Get-PimAdminRowAddress -Row $_ -Context $ctx) -ieq $u -and (Get-PimAdminStatusDecision -Row $_).disable })).Count) {
+                        # ADMIN-FULL-ADDRESS-1: a line says off, and the account is on and was never noted here: a name without an address switches nobody off.
+                        # When the automatic offboarding does it (a passed last day or Retire), the sentence is not written.
+                        $__job = (Test-PimAutoOffboardingEnabled) -and (Get-PimOffboardMode) -match '(?i)^enforce' -and @($__offs | Where-Object { "$((Get-PimAdminOffboardCandidate -Row $_).kind)" -eq 'offboard' }).Count
+                        $__l = @($rows | Where-Object { "$($_.userPrincipalName)" -ieq $u })[0]; if ($null -eq $__kn) { $__kn = Get-PimAdminKnown }
+                        $__was = $__kn.ok -and $__kn.map[$u.ToLowerInvariant()] -and "$($__kn.map[$u.ToLowerInvariant()]['on'])"
+                        if (-not $__was -and $__l -and (Test-PimAdminValueTrue $__l.accountEnabled) -and "$($__l.onPremisesSyncEnabled)" -ine 'True') {
+                            $__say = if ($__job) { 'The automatic offboarding switches this account off' } elseif ($__kn.ok) { 'This line has no full address. Write the full address in Advanced View (grid) > Admin accounts, and PIM Manager switches the account off' } else { 'This line has no full address, and it could not be read whether the account was on here before, so it stays on in this run. The next run tries again' }
+                            $__k = Get-PimAdminRowKey -Row ([pscustomobject]@{ UserPrincipalName = $u }); $__foreign[$__k] = $u; $ctx['adminsNoAddress'][$__k] = "$__say."; $__noAddrLive += $__l
+                            if ($__job) { continue }
+                            Write-Warning "    [admins] ${u}: $__say."
+                            if (-not $__kn.ok -and $null -ne $ctx['__pimScopeWarnings']) { [void]$ctx['__pimScopeWarnings'].Add("${u}: $__say") }   # such a run is not done
+                            if (-not $ctx['__pimWhatIf']) { Write-PimPassHeldAudit -Upn "$(Get-PimRowProp -Row $__d -Names @('UserPrincipalName','UserName'))".Trim() -Reason $__say -Action 'account.disable.refused' -Show }
+                        }
                     }
                 }
             }
@@ -1441,7 +1623,8 @@ function New-PimAdminsProvider {
             $__keyOfLive = { param($r) Get-PimAdminRowKey -Row $r }
             $__pinsNow = $null
             if (Get-Command Get-PimAdminDeletePins -ErrorAction SilentlyContinue) { try { $__pinsNow = Get-PimAdminDeletePins } catch { $__pinsNow = $null } }
-            $__gone = @(Set-PimAdminsAccountGoneMarks -Desired @($ctx['adminsDesiredAll']) -Live $live -KeyOf $__keyOfLive -Pins $__pinsNow)
+            $liveAndNoAddress = @($live) + $__noAddrLive   # those accounts are there: their line is not finished
+            $__gone = @(Set-PimAdminsAccountGoneMarks -Desired @($ctx['adminsDesiredAll']) -Live $liveAndNoAddress -KeyOf $__keyOfLive -Pins $__pinsNow)
             $ctx['adminsDeletedGone'] = $__gone
             if ($__gone.Count) {
                 Write-Host ("    [admins] {0} row(s) say AccountStatus=Deleted or Removed and their account is not in this read -- nothing to create, nothing to delete; each is finished once the directory confirms the account is gone: {1}" -f $__gone.Count, (($__gone | Select-Object -First 8) -join ', ')) -ForegroundColor DarkGray
@@ -1543,7 +1726,7 @@ function New-PimAdminsProvider {
             $__fk = Get-PimAdminRowKey -Row $item.desired
             if ($ctx -and $ctx['adminsForeign'] -is [hashtable] -and $__fk -and $ctx['adminsForeign'].ContainsKey($__fk)) {
                 if ("$($ctx['adminsNotKnown'][$__fk])") { throw "it is not known whether PIM Manager made the account $($ctx['adminsForeign'][$__fk]), or it was here before, so nothing was changed on it; it is tried again at the next run ($($ctx['adminsNotKnown'][$__fk]))" }
-                $__ft = Get-PimAdminForeignAccountText -Upn "$($ctx['adminsForeign'][$__fk])" -Shared:(Test-PimAdminRowIsCentral -Row $item.desired)
+                $__ft = if ("$($ctx['adminsNoAddress'][$__fk])") { "$($ctx['adminsNoAddress'][$__fk])" } else { Get-PimAdminForeignAccountText -Upn "$($ctx['adminsForeign'][$__fk])" -Shared:(Test-PimAdminRowIsCentral -Row $item.desired) }
                 Write-Host ("    [skip] {0}: {1}" -f $item.key, $__ft) -ForegroundColor DarkYellow
                 return [pscustomobject]@{ pimApplied = $false; reason = $__ft }
             }
@@ -1562,23 +1745,10 @@ function New-PimAdminsProvider {
             # is invalid". The diff KEY is an identity, not an address: the address comes from the
             # desired row (as AdminTap.ApplyCreate already does), and only if the row carries none
             # do we compose it from the tenant's default verified domain.
-            $upn = "$(Get-PimRowProp -Row $item.desired -Names @('UserPrincipalName','userPrincipalName','UPN','upn'))".Trim()
-            if ($upn -notmatch '@') {
-                $local = if ($upn) { $upn } else { ("$($item.key)" -split '@')[0] }   # the key of a shared administrator is a whole address
-                # REQ-T: pin -> this tenant's Admin account domain setting -> default domain (Get-PimAdminUpnDomain).
-                $dom = "$(Get-PimAdminUpnDomain)".Trim()
-                # BUG-20: this used to carry its OWN copy of the /organization lookup. It was
-                # the CORRECT copy -- it unwrapped .value -- while Get-PimTargetDefaultDomain's
-                # did not, so the two disagreed in every tenant: accounts were created at the
-                # right domain while the assignment to those same accounts could not resolve
-                # them. One resolver now serves both paths, so they cannot diverge again.
-                # The $global: overrides above still win, on purpose: in an MSP fanout the
-                # operator may pin the domain, and Get-PimTargetDefaultDomain deliberately
-                # answers for the tenant the CURRENT token authenticates to.
-                if (-not $dom) { $dom = "$(Get-PimTargetDefaultDomain)".Trim() }
-                if (-not $dom) { throw "Admins: cannot create '$local' -- the desired row carries no UserPrincipalName and no default verified domain could be resolved. Refusing to POST a domainless UPN." }
-                $upn = "$local@$dom"
-            }
+            # REQ-T: pin -> this tenant's Admin account domain setting -> default domain (Get-PimAdminUpnDomain).
+            # BUG-20, ADMIN-FULL-ADDRESS-1: the address is put together in one place, which the look-up in GetLive uses too.
+            $upn = Get-PimAdminRowAddress -Row $item.desired -Context $ctx
+            if (-not $upn) { throw "Admins: cannot create '$($item.key)' -- the desired row carries no UserPrincipalName with a domain and no default verified domain could be resolved. Refusing to POST a domainless UPN." }
             $disp = Get-PimRowProp -Row $item.desired -Names @('DisplayName','displayName')
             if (-not $disp) { $disp = $upn }
             $nick = ($upn -split '@')[0]
@@ -1682,9 +1852,13 @@ function New-PimAdminsProvider {
                 $__cdec = if (Get-Command Get-PimAdminDeletePinDecision -ErrorAction SilentlyContinue) { Get-PimAdminDeletePinDecision -Pins $__cpins -Key "$($item.key)" -LiveObjectId "$($l.id)" -Source central } else { $null }
                 if ($__cdec -and $__cdec.act) {
                     $__cres = Remove-PimAdminAccountApproved -Item $item -Context $ctx -Source central -Pins $__cpins -PinsGiven
+                    if ($__cres -and $__cres.PSObject.Properties['emergency']) { return $__cres }   # EMERGENCY-DELETE-1: not switched off or signed out either, on what the run read earlier
                     if ($__cres -and $__cres.PSObject.Properties['pimApplied'] -and -not $__cres.pimApplied -and "$($__cres.reason)" -notmatch 'already gone|not found') {
                         Write-Host ("    [admins] {0}: central delete not made now ({1}) -- disabled here meanwhile" -f $item.key, "$($__cres.reason)") -ForegroundColor DarkYellow
                     } else { return $__cres }
+                } elseif ($__cdec -and "$($__cdec.code)" -eq 'closed' -and ($__still = Get-PimAdminDeleteEmergencyStop -Live $l -Key "$($item.key)".Trim().ToLowerInvariant() -Context $ctx) -and $__still.code -in 'named', 'unread') {
+                    Write-Host ("    [!] {0}: central row says Deleted -- nothing is done with it: {1}" -f $item.key, "$($__cdec.reason)") -ForegroundColor Yellow
+                    return [pscustomobject]@{ pimApplied = $false; reason = "$($__cdec.reason)" }
                 } else {
                     Write-Host ("    [admins] {0}: CENTRAL row says Deleted -- disabled here; {1}" -f $item.key, $(if ($__cdec) { "$($__cdec.reason)" } else { 'the delete pins library is not loaded' })) -ForegroundColor DarkYellow
                 }
@@ -1706,13 +1880,14 @@ function New-PimAdminsProvider {
                 if (-not $st) { $blocked = 'no circuit-breaker decision was made for this pass -- refusing to disable (fail closed)' }
                 elseif (@($st.breakGlass) -contains $key) { $blocked = 'BREAK-GLASS account -- never disabled' }
                 elseif ($st.unauthorized -is [hashtable] -and $st.unauthorized.ContainsKey($key)) { $blocked = "MSP status change NOT authorised: $($st.unauthorized[$key])" }
-                elseif ($st.PSObject.Properties['lastGlobalAdmin'] -and $st.lastGlobalAdmin -is [hashtable] -and $st.lastGlobalAdmin.ContainsKey($key)) { $blocked = "last Global Administrator guard: $($st.lastGlobalAdmin[$key])" }
+                elseif ($st.PSObject.Properties['lastGlobalAdmin'] -and $st.lastGlobalAdmin -is [hashtable] -and $st.lastGlobalAdmin.ContainsKey($key)) { $blocked = "$($st.lastGlobalAdmin[$key])" }
                 elseif ($st.PSObject.Properties['lastSuperAdmin'] -and $st.lastSuperAdmin -is [hashtable] -and $st.lastSuperAdmin.ContainsKey($key)) { $blocked = "$($st.lastSuperAdmin[$key])" }
                 elseif (-not $st.decision -or -not $st.decision.allowed) {
                     $tr = if ($st.decision) { "$($st.decision.tripped)" } else { 'no-decision' }
                     $rs = if ($st.decision) { "$($st.decision.reason)" } else { 'the account was not a disable candidate when the pass was decided' }
                     $blocked = "account-disable circuit breaker [$tr]: $rs"
                 }
+                elseif ($__em = Get-PimAdminDeleteEmergencyStop -Live $l -Key $key -Context $ctx -Never 'is never switched off') { $blocked = "$($__em.text)" }
                 elseif ((Get-Command Complete-PimGuardRelease -ErrorAction SilentlyContinue) -and -not (Complete-PimGuardRelease -Context $ctx -Scope 'Admins')) { $blocked = 'a release this plan needs is no longer there' }
                 else { $body['accountEnabled'] = $false; $disabling = $true }
             } elseif ($dec.desiredEnabled -eq $true -and -not $on -and $dec.mayEnable -and -not $l.PSObject.Properties['__pimStaysOff']) {
@@ -3824,11 +3999,14 @@ function Get-PimDepartmentOwnerIndex {
 function ConvertTo-PimDepartmentOwnerIndex {
     # PURE. The rows of PIM-Definitions-Departments -> department (lower case) -> its owners as they are written.
     param([AllowNull()][AllowEmptyCollection()][object[]]$Rows)
+    # DEPT-ONE-LINE-1, APPROVER-NEEDED-1: a department and its groups stand in the same list. The line that counts for the owners comes last:
+    # the department's own line (the one without a GroupTag) when it names an owner, else a group's line that names one. A line without an
+    # owner never takes one away. The page's check follows the same rule (PIM-APR-001).
     $h = @{}
-    foreach ($r in @($Rows | Where-Object { $null -ne $_ })) {
-        $dept = Get-PimRowProp -Row $r -Names @('Department', 'DepartmentName', 'Name')
-        $own  = Get-PimRowProp -Row $r -Names @('Owners', 'DeptOwner', 'DepartmentOwner', 'ManagerEmail')
-        if ($dept) { $h[$dept.ToLowerInvariant()] = $own }
+    $first = { param($Row, $Names) foreach ($n in $Names) { $v = "$(Get-PimRowProp -Row $Row -Names @($n))".Trim(); if ($v) { return $v } }; '' }
+    foreach ($r in @(Sort-PimDepartmentLines -Rows $Rows)) {
+        $dept = (& $first $r @('Department', 'DepartmentName', 'Name')).ToLowerInvariant()
+        if ($dept) { $h[$dept] = & $first $r @('Owners', 'DeptOwner', 'DepartmentOwner', 'ManagerEmail') }
     }
     return $h
 }
@@ -3860,19 +4038,37 @@ function Save-PimPassReceivers {
             if ($k -and "$($k.state)" -eq 'ok' -and ($now - [long]$k.at) -lt 3600) { $new[$a] = $k; continue }
             $s = Get-PimMailAccountState -Address $a
             $new[$a] = @{ state = "$($s.state)"; why = "$($s.why)"; at = $now }
+            if ("$($s.state)" -eq 'gone' -or (Read-PimOwnerRecord -Name 'OwnerAccountGone').map.ContainsKey($a)) { [void](Resolve-PimOwnerId $a) }   # says for sure whether an account has the name
+            if ("$($s.state)" -eq 'other') { Set-PimOwnerOtherAccount -Address $a } elseif ("$($s.state)" -eq 'ok') { Set-PimOwnerOtherAccount -Address $a -Right }
         }
         if ($new.Count -or $was.map.Count) { [void](Save-PimAdminLifecycleStore -Name 'PassReceivers' -Map $new) }
     } catch { Write-Warning "  [AdminTap] it could not be checked whether the owners of the departments can receive a pass: $($_.Exception.Message)" }
 }
 
+function Get-PimPassNotMadeText {
+    # PURE. PASS-NOT-MADE-SAID-1: the one sentence of a run that made no first-time pass, because it could not have been mailed.
+    param([int]$Count, [string]$Why)
+    return ("no first-time pass was made and nothing was sent for {0} administrator{1}, because {2}" -f $Count, $(if ($Count -eq 1) { '' } else { 's' }), $Why.TrimEnd('.', ' '))
+}
+
 function Write-PimPassHeldAudit {
     # A pass that nobody can get is refused in every run: written down once a day per person and reason, not once a run.
-    param([Parameter(Mandatory)][string]$Upn, [string]$Reason, [string]$Action = 'tap.create.refused')
+    # -Show: the reason is about this account and not about the mail, so the list of passes shows it with the person.
+    param([Parameter(Mandatory)][string]$Upn, [string]$Reason, [string]$Action = 'tap.create.refused', [switch]$Show)
     $k = $Upn.Trim().ToLowerInvariant(); $day = [datetime]::UtcNow.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
     $st = Get-PimAdminLifecycleStore -Name 'AdminTapHeld'
     if ($st.ok -and $st.map.ContainsKey($k) -and "$($st.map[$k].reason)" -eq $Reason -and "$($st.map[$k].day)" -eq $day) { return }
     Write-PimAdminLifecycleAudit -Action $Action -Target $Upn -After @{ reason = $Reason } -Result 'refused'
-    if ($st.ok) { $st.map[$k] = @{ reason = $Reason; day = $day }; [void](Save-PimAdminLifecycleStore -Name 'AdminTapHeld' -Map $st.map) }
+    if ($st.ok) { $st.map[$k] = @{ reason = $Reason; day = $day }; if ($Show) { $st.map[$k]['show'] = $true }; [void](Save-PimAdminLifecycleStore -Name 'AdminTapHeld' -Map $st.map) }
+}
+
+function Clear-PimPassHeld {
+    # These people have a pass or an own way to sign in now: the list of passes no longer says why there is none (Write-PimPassHeldAudit -Show).
+    param([AllowEmptyCollection()][string[]]$Upn = @())
+    $st = Get-PimAdminLifecycleStore -Name 'AdminTapHeld'; if (-not $st.ok) { return }
+    $gone = @($Upn | Where-Object { $_ -and $st.map.ContainsKey($_) -and $st.map[$_]['show'] })
+    foreach ($k in $gone) { $st.map.Remove($k) }
+    if ($gone.Count) { [void](Save-PimAdminLifecycleStore -Name 'AdminTapHeld' -Map $st.map) }
 }
 
 function Split-PimOwners {
@@ -3894,7 +4090,7 @@ function Resolve-PimGroupOwnerIds {
             $names = @(Get-PimGroupOwnerEntries -Row $Row -After $n | Select-Object -Unique); if (-not $names.Count) { break }
             if (($names -join '|') -eq $seen) { continue }; $seen = $names -join '|'
             $found = New-Object System.Collections.Generic.List[object]; $open = $false
-            foreach ($u in $names) { $id = Resolve-PimPrincipalId $u; if ($id) { [void]$found.Add($id) } elseif (-not $global:PIM_PersonNotFound) { $open = $true } }
+            foreach ($u in $names) { $id = Resolve-PimOwnerId $u; if ($id) { [void]$found.Add($id) } elseif (-not $global:PIM_PersonNotFound) { $open = $true } }
             if ($found.Count -or $open) { return , $found.ToArray() }
             Write-Host "    [approvers] $(Get-PimRowProp -Row $Row -Names @('GroupName')): $($names -join ', ') has no account any more" -ForegroundColor DarkYellow
         }
@@ -3903,7 +4099,7 @@ function Resolve-PimGroupOwnerIds {
     $upns = @(Get-PimGroupOwnerEntries -Row $Row)
     if ($Ctx['ownersOut']) { $upns = @($upns | Where-Object { -not $Ctx['ownersOut'].ContainsKey("$_".Trim().ToLowerInvariant()) }) }   # LEAVER-NOT-OURS-1: nobody who left is made owner
     $ids = New-Object System.Collections.Generic.List[object]
-    foreach ($u in ($upns | Select-Object -Unique)) { $id = Resolve-PimPrincipalId $u; if ($id) { [void]$ids.Add($id) } }
+    foreach ($u in ($upns | Select-Object -Unique)) { $id = Resolve-PimOwnerId $u; if ($id) { [void]$ids.Add($id) } }
     , $ids.ToArray()
 }
 
@@ -7735,10 +7931,10 @@ function Invoke-PimGroupsPolicyApply {
             # @odata.type + userId; a 'description' property also triggers 'InvalidPolicy'.
             $approversList = New-Object System.Collections.Generic.List[object]
             $approverIds = @($d.ApproverIds)
-            if (-not $approverIds.Count) { foreach ($o in ("$($d.Owners)" -split '[|,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) { $oid=Resolve-PimPrincipalId $o; if ($oid) { $approverIds += $oid } } }
+            if (-not $approverIds.Count) { foreach ($o in ("$($d.Owners)" -split '[|,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) { $oid=Resolve-PimOwnerId $o; if ($oid) { $approverIds += $oid } } }
             foreach ($oid in (@($approverIds) | Select-Object -Unique)) { if ($oid) { $approversList.Add(@{ '@odata.type'='#microsoft.graph.singleUser'; userId="$oid" }) } }
             $approvers = $approversList.ToArray()
-            if (-not $approvers.Count) { throw "GroupsPolicies: approval-required for '$gn' but NO approver resolved (set Owners/SponsorUpn on the definition, or an Owners contact on its Department)" }
+            if (-not $approvers.Count) { throw "GroupsPolicies: approval-required for '$gn' but NO approver resolved (set Owners/SponsorUpn on the definition, or an Owners contact on its Department). The approvers Microsoft has now are kept" }
             $serial = ("$($d.Approval.mode)" -match '(?i)serial')
             $escMin = [int]("0" + "$($d.Approval.escalationHours)") * 60
             # Escalation approvers (optional template field 'escalationApprovers' = pipe/;/, UPN list).
@@ -7746,7 +7942,7 @@ function Invoke-PimGroupsPolicyApply {
             # escalationApprovers (InvalidPolicy). So escalation is ON only when both the template
             # asks for it (Serial) AND at least one escalation approver resolves.
             $escApprovers=@()
-            foreach ($o in ("$($d.Approval.escalationApprovers)" -split '[|,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) { $oid=Resolve-PimPrincipalId $o; if ($oid) { $escApprovers += @{ '@odata.type'='#microsoft.graph.singleUser'; userId=$oid } } }
+            foreach ($o in ("$($d.Approval.escalationApprovers)" -split '[|,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) { $oid=Resolve-PimOwnerId $o; if ($oid) { $escApprovers += @{ '@odata.type'='#microsoft.graph.singleUser'; userId=$oid } } }
             $escalationOn = ($serial -and $escApprovers.Count -gt 0)
             $body=@{ '@odata.type'='#microsoft.graph.unifiedRoleManagementPolicyApprovalRule'; id='Approval_EndUser_Assignment'
                 target=@{ caller='EndUser'; operations=@('all'); level='Assignment'; inheritableSettings=@(); enforcedSettings=@() }
@@ -7850,7 +8046,7 @@ function Get-PimEntraRolePolicyDesiredSet {
         $approverIds = @()
         if ($hasApproval) {
             foreach ($u in ("$approverUpns" -split '[|,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
-                $oid = Resolve-PimPrincipalId $u; if ($oid) { $approverIds += $oid }
+                $oid = Resolve-PimOwnerId $u; if ($oid) { $approverIds += $oid }
             }
         }
         # Notification: resolve `recipientsSource` against the row. An approval rule whose approvers are
@@ -8124,7 +8320,7 @@ function Invoke-PimEntraRolePolicyApply {
                     # template demands -- so this is a hard failure, not a Write-Verbose.
                     $approvers = @(); foreach ($oid in @($d.ApproverIds)) { $approvers += @{ '@odata.type'='#microsoft.graph.singleUser'; userId=$oid } }
                     if (-not $approvers.Count) {
-                        throw "EntraRolePolicies: template '$($d.TemplateId)' requires approval for '$rn' but NO approver resolved (set ApproverUpns on the role-assignment row)."
+                        throw "EntraRolePolicies: template '$($d.TemplateId)' requires approval for '$rn' but NO approver resolved (set ApproverUpns on the role-assignment row). The approvers Microsoft has now are kept."
                     }
                     $serial = ("$($d.Approval.mode)" -match '(?i)serial')
                     $escMin = 240; if ($d.Approval.escalationHours) { $escMin = [int]$d.Approval.escalationHours * 60 }
@@ -8302,7 +8498,7 @@ function Resolve-PimAzResPolicyApprovers {
     $ids = New-Object System.Collections.Generic.List[string]
     $upns = @("$($Target.ApproverUpns)" -split '[|,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($upns.Count) {
-        foreach ($u in $upns) { $oid = Resolve-PimPrincipalId $u; if ($oid -and -not $ids.Contains("$oid")) { $ids.Add("$oid") } }
+        foreach ($u in $upns) { $oid = Resolve-PimOwnerId $u; if ($oid -and -not $ids.Contains("$oid")) { $ids.Add("$oid") } }
         return [pscustomobject]@{ ids = $ids.ToArray(); source = 'ApproverUpns' }
     }
     $tags = @(@($Target.GroupTags) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToLowerInvariant() })
@@ -9698,7 +9894,7 @@ function Invoke-PimAzResPolicyUpdate {
         if (@($v.diffs | Where-Object { $_.blocked -eq 'no-approver' }).Count) {
             $where = if ("$($d.ApproverUpns)".Trim()) { 'the ApproverUpns on its assignment row resolve to no user' } else { "set Owners (or SponsorUpn, or the Department's owners) on the group definition(s) of GroupTag $((@($d.GroupTags) -join ', '))" }
             throw ("AzResPolicies [AZ-POLICY-NO-APPROVER]: template '$($d.TemplateId)' requires APPROVAL for $label but NO approver resolved, so NOTHING was written " +
-                   "(a policy is never left half-configured). To fix: $where.")
+                   "(a policy is never left half-configured) and the approvers Azure has now are kept. To fix: $where.")
         }
 
         $bodies = Get-PimAzResPolicyDesiredRuleBodies -Desired $d
@@ -10085,13 +10281,15 @@ function New-PimAdminTapProvider {
             param($ctx)
             # #8 + #10: only rows whose account is due, not disabled/revoked/offboarded, and whose
             # TAPStartDate is inside the lead window (Select-PimAdminTapCandidates). The rest wait.
+            # ONE-LINE-PER-ACCOUNT-1: the own and the shared lines as they are stored, also a shared one that is ignored next to an own line
+            $ctx['adminTapLines'] = @(@(Get-PimDesiredRowsFromStore -Entity 'Account-Definitions-Admins') + @(Get-PimDesiredRowsFromStore -Entity (Get-PimCentralAdminEntityName) -AbsentIsResolved))
             $sel = Select-PimAdminTapCandidates -Rows @(Get-PimDesiredRows -Entity 'Account-Definitions-Admins') -NowUtc ([datetime]::UtcNow)
             foreach ($x in @($sel.deferred)) { Write-Host ("    [AdminTap] {0}: {1}" -f $x.upn, $x.reason) -ForegroundColor DarkCyan }
             foreach ($x in @($sel.blocked))  { Write-Host ("    [AdminTap] {0}: no TAP -- {1}" -f $x.upn, $x.reason) -ForegroundColor DarkYellow }
             # LEAVER-NOT-OURS-1: no pass for a shared administrator whose account was here before, or as long as that is not known
             $__made = Get-PimAdminCreatedByPimMap
             $issue = @(foreach ($r in @($sel.issue)) {
-                    $o = Get-PimAdminSharedOrigin -Row $r -CreatedByPim $__made
+                    $o = if (Test-PimAdminRowIsCentral -Row $r) { Get-PimAdminSharedOrigin -Row $r -Upn (Get-PimAdminRowAddress -Row $r -Context $ctx) -CreatedByPim $__made }   # ADMIN-FULL-ADDRESS-1
                     if ($o -in 'not-ours', 'unknown') { Write-Host ("    [AdminTap] {0}: no TAP -- {1}" -f (Get-PimRowProp -Row $r -Names @('UserPrincipalName')), $(if ($o -eq 'unknown') { 'waits until the account is there and it is known who made it' } else { 'the account was here before PIM Manager, so its sign-in is not ours' })) -ForegroundColor DarkYellow } else { $r }
                 })
             $ctx['adminTapDesired'] = $issue
@@ -10115,7 +10313,7 @@ function New-PimAdminTapProvider {
             if (-not $store.ok -and $desired.Count -gt 0) {
                 Write-Warning "  [AdminTap] REFUSING to issue any TAP this run: issuance cannot be recorded ($($store.reason)), so issue-once could not be guaranteed."
             }
-            $backfill = $false
+            $backfill = $false; $__has = New-Object System.Collections.Generic.List[string]
             # 2026-09-23 (operator: "disable the automatic tap sending every day"): the 2026-09-21 re-issue below minted and
             # mailed a new pass every time the last one expired. It is OFF unless pim.Settings 'TapReissueUntilOnboarded'
             # is TRUE -- issue once again; a new pass is the Manager's Reset TAP.
@@ -10124,6 +10322,21 @@ function New-PimAdminTapProvider {
                 $upn = Get-PimRowProp -Row $d -Names @('UserPrincipalName')
                 $upnL = "$upn".Trim().ToLowerInvariant()
                 if (-not $store.ok) { $live.Add([pscustomobject]@{ UserPrincipalName=$upn }); continue }        # fail closed
+                # ADMIN-FULL-ADDRESS-1: the full address was written on a line that had only the name: what was noted for the name is this person's
+                $__name = if ($upnL -match '@') { ($upnL -split '@')[0] } else { '' }
+                if ($__name -and $store.map.ContainsKey($__name) -and -not $store.map.ContainsKey($upnL) -and -not @($ctx['adminTapLines'] | Where-Object { $_ -and "$($_.UserPrincipalName)".Trim() -ieq $__name }).Count) {
+                    $__at = @(Get-PimAdminUpnDomainCandidates)
+                    if (-not $__at.Count) {   # the domain is not known: no pass in this run, and such a run is not done
+                        $live.Add([pscustomobject]@{ UserPrincipalName=$upn })
+                        $__ndSay = 'the domain of the company could not be read, so of one or more administrators it is not known whether they had a pass already, and none was made for them; it is tried again at the next run'
+                        if ($null -ne $ctx['__pimScopeWarnings'] -and -not $ctx['__pimScopeWarnings'].Contains($__ndSay)) { [void]$ctx['__pimScopeWarnings'].Add($__ndSay); Write-Warning "  [AdminTap] $__ndSay." }
+                        continue
+                    }
+                    if ($__at -contains ($upnL -split '@')[1]) {
+                        $store.map[$upnL] = $store.map[$__name]; $backfill = $true
+                        Write-Host "    [AdminTap] ${upn}: what was noted about a pass for the name '$__name' counts for this address now. Is this another person? Order the pass with Reset TAP on the page Accounts & TAP."
+                    }
+                }
                 # NO-PASS-IS-SAID-1: it was written down that nobody got the pass, or that it is dead: an open item (ApplyUpdate) until this person has another
                 # pass or an own sign-in method. No new pass is made for it here.
                 $__no = if ($store.map.ContainsKey($upnL)) { Get-PimAdminNoPass -Record $store.map[$upnL] -Upn $upn }
@@ -10209,7 +10422,7 @@ function New-PimAdminTapProvider {
                             if ($__no.over) { $__rec = $__no.record; $__no = $null }
                         }
                         $store.map[$upnL] = $__rec
-                        $backfill = $true
+                        $backfill = $true; $__has.Add($upnL)
                         $live.Add([pscustomobject]@{ UserPrincipalName=$upn; noPass=$(if ($__no) { $__no.text }) })
                         continue
                     }
@@ -10221,7 +10434,7 @@ function New-PimAdminTapProvider {
                         "$($_.'@odata.type')" -match '(?i)fido2|microsoftAuthenticator|windowsHelloForBusiness|softwareOath|platformCredential|x509Certificate|passkey' })
                     if ($strong.Count) {
                         $store.map[$upnL] = @{ issuedAtUtc = ''; recordedAtUtc = [datetime]::UtcNow.ToString('o'); source = 'already onboarded: a strong sign-in method is registered' }
-                        $backfill = $true
+                        $backfill = $true; $__has.Add($upnL)
                         $live.Add([pscustomobject]@{ UserPrincipalName=$upn })
                     }
                 } catch {
@@ -10233,6 +10446,7 @@ function New-PimAdminTapProvider {
             if ($backfill -and -not (Save-PimAdminLifecycleStore -Name 'AdminTapIssuance' -Map $store.map)) {
                 Write-Warning '  [AdminTap] pre-existing TAPs were found but could not be recorded -- they are still NOT re-issued this run.'
             }
+            if ($__has.Count) { Clear-PimPassHeld -Upn $__has.ToArray() }
             $live.ToArray()
         }
         KeyOf = { param($r) (Get-PimRowProp -Row $r -Names @('UserPrincipalName')).ToLowerInvariant() }
@@ -10242,14 +10456,35 @@ function New-PimAdminTapProvider {
             param($item,$ctx)
             # ADMIN-EXISTING-ACCOUNT (b): never a TAP for an existing office account (defence in depth -- GetDesired drops it).
             if (Test-PimAdminIsExistingAccount -Row $item.desired) { return [pscustomobject]@{ pimApplied = $false; reason = 'existing account (office user) -- PIM never issues it a TAP' } }
-            $d=$item.desired; $upn=Get-PimRowProp -Row $d -Names @('UserPrincipalName'); $uid=Resolve-PimPrincipalId $upn
+            $d=$item.desired; $upn=Get-PimRowProp -Row $d -Names @('UserPrincipalName')
+            if ("$upn".Trim() -and -not (Test-PimAdminAddressSigns -Name "$upn")) {   # ONE-LINE-PER-ACCOUNT-1
+                $__sg = "no pass is made by itself. $((Get-PimAdminAddressSignsText).TrimEnd('.'))"
+                Write-Host "  [AdminTap] ${upn}: $__sg." -ForegroundColor DarkYellow
+                Write-PimPassHeldAudit -Upn $upn -Reason $__sg -Show
+                return [pscustomobject]@{ pimApplied = $false; reason = $__sg; pimNotMade = $true }
+            }
+            $uid=Resolve-PimPrincipalId $upn
             if (-not $uid) { throw "AdminTap: user '$upn' not found" }
             # ADMIN-TAKEOVER-1: no automatic pass for an emergency account (by name or object id): only a SuperAdmin has one made.
             $__bgIds = @($(if (Get-Command Get-PimBreakGlassIdentifiers -ErrorAction SilentlyContinue) { Get-PimBreakGlassIdentifiers } else { '<break-glass-list-unreadable>' }))
-            if (Test-PimRowIsBreakGlass -Row ([pscustomobject]@{ id = "$uid"; userPrincipalName = "$upn" }) -Identifiers $__bgIds) {
+            $__found = @($Global:Users_All_ID) | Where-Object { $_ -and "$($_.Id)" -ieq "$uid" } | Select-Object -First 1   # a line with only a name: the addresses it stands for
+            if (Test-PimRowIsBreakGlass -Row ([pscustomobject]@{ id = "$uid"; userPrincipalName = "$upn"; principalUpn = "$($__found.UserPrincipalName)"; principalName = (Get-PimAdminRowAddress -Row $d -Context $ctx) }) -Identifiers $__bgIds) {
                 $__bgWhy = $(if ($__bgIds -contains '<break-glass-list-unreadable>') { 'the list of emergency accounts could not be read' } else { 'this is an emergency account: only a SuperAdmin can have a pass made for it' })
                 Write-Warning "  [AdminTap] $upn -- no pass was made: $__bgWhy."
-                return [pscustomobject]@{ pimApplied = $false; reason = $__bgWhy }
+                return [pscustomobject]@{ pimApplied = $false; reason = $__bgWhy; pimNotMade = $true }
+            }
+            # PASS-ONLY-FOR-OURS-1: no pass by itself for an account of which it is not written down that PIM Manager made it. Whoever comes here would be given a
+            # new pass, the first one or the next one (TapReissueUntilOnboarded), so it is always asked.
+            $__org = Get-PimAdminPassOrigin -Row $d -Id "$uid" -Context $ctx
+            if ($__org.text) {
+                if ($__org.how -eq 'not-known') {
+                    Write-Warning "  [AdminTap] ${upn}: $($__org.text)."
+                    # said once in the result of the run: such a run is not done, so the next one looks again
+                    $__nkSay = 'of one or more administrators it is not known whether PIM Manager made the account, so no first pass was made for them; it is tried again at the next run'
+                    if ($null -ne $ctx['__pimScopeWarnings'] -and -not $ctx['__pimScopeWarnings'].Contains($__nkSay)) { [void]$ctx['__pimScopeWarnings'].Add($__nkSay) }
+                } else { Write-Host "  [AdminTap] ${upn}: $($__org.text)." -ForegroundColor DarkYellow }
+                Write-PimPassHeldAudit -Upn $upn -Reason $__org.text -Show
+                return [pscustomobject]@{ pimApplied = $false; reason = $__org.text; pimNotMade = $true }
             }
             # 2026-09-21: no TAPLifetimeHours on the row = as long as the tenant's TAP policy allows (New-PimTapRequestBody -1).
             $hrs=[int]("0"+(Get-PimRowProp -Row $d -Names @('TAPLifetimeHours'))); $__tapMins = if ($hrs -gt 0) { $hrs*60 } else { -1 }
@@ -10271,7 +10506,7 @@ function New-PimAdminTapProvider {
             if ($__tp.held) {
                 Write-Warning "  [AdminTap] $upn -- no TAP issued (nothing changed): $($__tp.reason)."
                 Write-PimPassHeldAudit -Upn $upn -Reason "$($__tp.reason)"
-                return [pscustomobject]@{ pimApplied = $false; reason = "$($__tp.reason)" }
+                return [pscustomobject]@{ pimApplied = $false; reason = "$($__tp.reason)"; pimNotMade = $true }
             }
             $mgr = (@($__tp.recipients) -join ';')
             if (Get-Command Test-PimTapMailReady -ErrorAction SilentlyContinue) {
@@ -10292,7 +10527,20 @@ function New-PimAdminTapProvider {
                     # it, so the loudest possible warning was reported as a success.
                     # 🪤 A refusal that reports success is worse than no guard at all: without the
                     # guard you get a bad credential you can see, with it you get a green you trust.
-                    return [pscustomobject]@{ pimApplied = $false; reason = "$($mailChk.reason)" }
+                    # PASS-NOT-MADE-SAID-1: ...and not only in the log. The person is written down (Home and the audit trail say it), and
+                    # the run says it once, in plain words, with how many. No receiver at all is another matter: said on the person's row.
+                    if ("$mgr".Trim()) {
+                        Write-PimPassHeldAudit -Upn $upn -Reason "$($mailChk.reason)"
+                        $__nm = $ctx['adminTapNoMail']; if (-not $__nm) { $__nm = @{}; $ctx['adminTapNoMail'] = $__nm }
+                        $__nmWhy = if ("$($mailChk.plain)") { "$($mailChk.plain). Set it up under Get Started > Mail sender" } else { "the mail cannot be sent: $($mailChk.reason)" }
+                        $__nmOne = $__nm[$__nmWhy]; if (-not $__nmOne) { $__nmOne = @{ count = 0; text = '' }; $__nm[$__nmWhy] = $__nmOne }
+                        if ($null -ne $ctx['__pimScopeWarnings']) {
+                            if ($__nmOne.text) { [void]$ctx['__pimScopeWarnings'].Remove($__nmOne.text) }
+                            $__nmOne.count++; $__nmOne.text = Get-PimPassNotMadeText -Count $__nmOne.count -Why $__nmWhy
+                            [void]$ctx['__pimScopeWarnings'].Add($__nmOne.text)
+                        }
+                    }
+                    return [pscustomobject]@{ pimApplied = $false; reason = "$($mailChk.reason)"; pimNotMade = $true }
                 }
             }
 
@@ -10302,8 +10550,21 @@ function New-PimAdminTapProvider {
             if (-not $__store) { $__store = Get-PimAdminLifecycleStore -Name 'AdminTapIssuance' }
             if (-not $__store.ok) {
                 Write-Warning "  [AdminTap] $upn -- REFUSING to issue: the issuance cannot be recorded ($($__store.reason)). Nothing was changed."
-                return [pscustomobject]@{ pimApplied = $false; reason = "issuance cannot be recorded: $($__store.reason)" }
+                return [pscustomobject]@{ pimApplied = $false; reason = "issuance cannot be recorded: $($__store.reason)"; pimNotMade = $true }
             }
+
+            # ONE-LINE-PER-ACCOUNT-1: the account has the address of the line (a name alone: at a domain this company makes its administrators in); from
+            # here on only the id Microsoft gave back. A new account can take a few seconds to be seen: the same wait as for the pass itself.
+            $__at = if ("$upn" -match '@') { "$upn" } else { Get-PimAdminUpnDomainCandidates | ForEach-Object { "$("$upn".Trim())@$_" } | Where-Object { $_ -ieq "$($__org.upn)" } | Select-Object -First 1 }
+            $__acc = Get-PimPassAccount -Account "$uid" -Address "$__at" -Read { param($path) Invoke-PimReplicationRetry -Label "the account of $upn" -Action { Invoke-PimGraph -Path $path } }
+            if (-not $__acc.ok) {
+                $__why = "no pass is made by itself. $($__acc.reason.TrimEnd('.'))"
+                Write-Host "  [AdminTap] ${upn}: $__why.$(if ($__acc.upn) { " (Microsoft: $($__acc.upn))" })" -ForegroundColor DarkYellow
+                Write-PimPassHeldAudit -Upn $upn -Reason $__why -Show
+                if ($__acc.again) { throw "AdminTap: ${upn}: $__why" }   # such a run is not done, so the next one looks again
+                return [pscustomobject]@{ pimApplied = $false; reason = $__why; pimNotMade = $true }
+            }
+            $uid = $__acc.id
 
             # Entra allows exactly ONE TAP per user, so a dead pass must be REMOVED before a new
             # one can be created. This is the step that was done by hand to recover the managing tenant.
@@ -10382,6 +10643,7 @@ function New-PimAdminTapProvider {
             }
             if (-not $__tapMailFail) {   # NO-PASS-IS-SAID-1: somebody has it
                 $__store.map["$upn".Trim().ToLowerInvariant()].Remove('noPass'); $__kept = Save-PimAdminLifecycleStore -Name 'AdminTapIssuance' -Map $__store.map
+                Clear-PimPassHeld -Upn "$upn".Trim().ToLowerInvariant()
                 if (-not $__kept) { Write-Warning "  [AdminTap] $upn -- the mail with the pass went out, but that could not be written down: the next run names this person once more." }
             }
             # #10: Teams / Slack as well, when a TAP delivery channel is configured (v1 11426-11452).
@@ -10493,7 +10755,7 @@ function New-PimGroupOwnersProvider {
                 # 95.2l ON: the same owners, each with the entry it came from and what it is (a person or not).
                 $__seen = @{}
                 foreach ($e in @(Get-PimGroupOwnerEntries -Row $g | Where-Object { -not $ctx['ownersOut'].ContainsKey("$_".Trim().ToLowerInvariant()) })) {
-                    $oid = Resolve-PimPrincipalId $e
+                    $oid = Resolve-PimOwnerId $e
                     if (-not $oid -or $__seen.ContainsKey("$oid".ToLowerInvariant())) { continue }
                     $__seen["$oid".ToLowerInvariant()] = $true
                     $out.Add([pscustomobject]@{ GroupName = $g.GroupName; OwnerId = "$oid"; OwnerRef = "$e"; OwnerKind = (Resolve-PimGroupOwnerEntryKind -Entry "$e" -Id "$oid"); pimDerivedFrom = $__from })
@@ -11640,7 +11902,10 @@ function Invoke-PimAdminOffboardSteps {
     if ($Live.notOurs -or ($null -ne $Desired -and (Test-PimAdminIsExistingAccount -Row $Desired))) { $steps = @($steps | Where-Object { $_ -in 'memberships', 'roles', 'owners', 'again' }) }
     $done = New-Object System.Collections.Generic.List[string]
     $refused = New-Object System.Collections.Generic.List[string]   # OFFBOARD-REFUSED-1: what is not done; still owed, and this run is FAILED
-    if ($steps -contains 'disable') {
+    # The list of emergency accounts is read again right before each step that takes something away. Named meanwhile, or not readable: the rest waits.
+    $hold = @{ why = '' }
+    $free = { if (-not $hold.why) { $hold.why = "$((Get-PimAdminDeleteEmergencyStop -Live $Live -Key $upnL -Context $Context -Asked 'offboardUnnamedAsked' -Never 'keeps its access').text)" }; -not $hold.why }
+    if ($steps -contains 'disable' -and (& $free)) {
         # SESSIONS-WITH-SWITCH-OFF-1: a repeated switch-off ends the sessions again. Recorded before it, so a refusal or a run that
         # stops in between leaves them owed. A record that is not saved here does not hold the switch-off back.
         if ("$($st['revokedAtUtc'])".Trim()) { $st['sessionsOpenUtc'] = & $now; try { & $save } catch { Write-Warning "  [Offboard] $($_.Exception.Message)" } }
@@ -11661,18 +11926,18 @@ function Invoke-PimAdminOffboardSteps {
         Write-PimAdminLifecycleAudit -Action 'account.offboard.disable' -Target $upn -After @{ accountEnabled = $false; reason = "$($Live.reason)" }
     }
     $sessionsEnded = $false
-    if ($steps -contains 'sessions') {
+    if ($steps -contains 'sessions' -and $(if ($steps -contains 'disable') { -not $hold.why } else { & $free })) {   # with the switch-off, so asked once
         try { Invoke-PimGraph -Method POST -Path "/users/$uid/revokeSignInSessions" -Body @{} | Out-Null; $sessionsEnded = $true; $st.Remove('sessionsOpenUtc'); [void]$done.Add('sessions revoked') }
         catch { [void]$refused.Add("end sessions: $($_.Exception.Message)"); [void]$other.Add("end sessions: $($_.Exception.Message)"); Write-Warning "  [Offboard] $upn -- revokeSignInSessions failed (the other steps go on; this one stays owed): $($_.Exception.Message)" }
     }
-    if ($steps -contains 'again') {   # GONE-WHEN-SEEN-GONE-1: asked for in an earlier run, and Microsoft still shows it
+    if ($steps -contains 'again' -and (& $free)) {   # GONE-WHEN-SEEN-GONE-1: asked for in an earlier run, and Microsoft still shows it
         $no = @(Invoke-PimAccessAskAgain -PrincipalId $uid -Upn $upn -Items @($Live.shown))
         foreach ($e in $no) { [void]$refused.Add($e); [void]$other.Add($e) }
         if ($no.Count -lt @($Live.shown).Count) { [void]$done.Add("asked again for what Microsoft still shows ($(@($Live.shown).Count - $no.Count))") }
     }
     $asked = [System.Collections.Generic.List[object]]::new(); foreach ($i in @(Get-PimAccessAsked -State $st)) { if ($i) { $asked.Add($i) } }   # and what Microsoft says yes to in this run
     $given = New-Object System.Collections.Generic.List[string]   # the direct roles and the ownerships that were taken, by name
-    if ($steps -contains 'roles') {
+    if ($steps -contains 'roles' -and (& $free)) {
         try {
             $held = @(Get-PimAdminDirectRolesNow -PrincipalId $uid -Rows @(Get-PimAdminDirectRoleRows -Upn $upn -PrincipalId $uid -Context $Context))
             foreach ($h in $held) { [void](Remove-PimDirRoleAssignment -Live $h -What "$upn / $($h.RoleDefinitionName)"); $given.Add("the role $($h.RoleDefinitionName)"); $asked.Add(@{ kind = 'role'; role = "$($h.RoleDefinitionName)"; type = "$($h.AssignmentType)"; name = "the role $($h.RoleDefinitionName)"; start = (Get-PimUtcStamp $h.startDateTime); since = [datetime]::UtcNow }); Write-PimTakenFromLeaver -Scope 'EntraRolesDirect' -Entity 'PIM-Assignments-Roles-Direct' -Key "$uid|$($h.RoleDefinitionName)|$($h.AssignmentType)" -Upn $upn }
@@ -11680,7 +11945,7 @@ function Invoke-PimAdminOffboardSteps {
             $st['directRolesUtc'] = & $now; [void]$done.Add("Entra roles removed ($($held.Count))")
         } catch { [void]$refused.Add("take the Entra roles away: $($_.Exception.Message)"); [void]$other.Add("take the Entra roles away: $($_.Exception.Message)") }
     }
-    if ($steps -contains 'owners') {
+    if ($steps -contains 'owners' -and (& $free)) {
         $not = New-Object System.Collections.Generic.List[string]; $lastOf = New-Object System.Collections.Generic.List[string]
         try {
             $ix = Get-PimGroupOwnerIndex -Context $Context
@@ -11703,7 +11968,7 @@ function Invoke-PimAdminOffboardSteps {
             Write-Warning "  [Offboard] $say"; if ($Context['__pimScopeWarnings'] -is [System.Collections.IList]) { [void]$Context['__pimScopeWarnings'].Add($say) }
         }
     }
-    if ($steps -contains 'memberships') {
+    if ($steps -contains 'memberships' -and (& $free)) {
         $closedBefore = [bool]("$($st['membershipErrors'])".Trim() -and "$($st['membershipsRemovedUtc'])".Trim())   # closed before with refused removals
         $owing = Get-PimOffboardOwed -State $st
         $m = Remove-PimAdminGroupMemberships -PrincipalId $uid -Cache $Context -Owing $owing
@@ -11738,7 +12003,7 @@ function Invoke-PimAdminOffboardSteps {
     }
     if ($steps -contains 'disable' -or $steps -contains 'sessions' -or $steps -contains 'memberships' -or $steps -contains 'roles' -or $steps -contains 'owners' -or $steps -contains 'again') { & $save }
     # The notice says the sessions are ended and the memberships removed: it waits until that is true.
-    if ($steps -contains 'notice' -and -not $refused.Count -and -not "$($st['accessAsked'])".Trim()) {
+    if ($steps -contains 'notice' -and -not $hold.why -and -not $refused.Count -and -not "$($st['accessAsked'])".Trim()) {
         $rcpt = ''; $rcptWhy = ''
         if (Get-Command Get-PimAdminMailRecipientPlan -ErrorAction SilentlyContinue) {
             # 71.19: sponsor department owners (ManagerEmail only as the legacy fallback, inside the plan).
@@ -11787,6 +12052,11 @@ function Invoke-PimAdminOffboardSteps {
         $plain = if (Get-Command Get-PimRefusalText -ErrorAction SilentlyContinue) { Get-PimRefusalText -Message ($refused -join ' | ') } else { '' }   # P2-LICENCE-1
         throw ("ACCESS-NOT-REMOVED: {0} is not fully offboarded yet. Not done: {1}. PIM Manager tries again on the next run. $(if ($plain) { "$plain " })Microsoft's answer: {2}" -f $upn, $refused.Count, ($refused -join ' | '))
     }
+    if ($hold.why) {
+        Write-Host ("    [!] {0}: {1} -- {2}" -f $upn, $(if ($done.Count) { "offboarding stopped after: $($done -join '; ')" } else { 'offboarding NOT run' }), $hold.why) -ForegroundColor Yellow
+        if (-not $done.Count) { return [pscustomobject]@{ pimApplied = $false; reason = $hold.why } }
+        return [pscustomobject]@{ pimApplied = $true; steps = $done.ToArray(); pimWaits = "the rest is not done: $($hold.why)" }
+    }
     if ($done.Count -eq 0) { return [pscustomobject]@{ pimApplied = $false; reason = 'no offboarding step completed this run (see the warnings above)' } }
     Write-Host ("    [offboard] {0}: {1}" -f $upn, ($done -join '; ')) -ForegroundColor Yellow
     return [pscustomobject]@{ pimApplied = $true; steps = $done.ToArray() }
@@ -11797,7 +12067,40 @@ function Set-PimAdminCheckAnswer {
     param([AllowNull()][AllowEmptyCollection()][object[]]$Records = @(), [AllowNull()][object]$Answer, [Parameter(Mandatory)][scriptblock]$KeyOf, [string]$NotDone = 'not done')
     foreach ($r in @($Records)) {
         if ($null -eq $Answer) { $r.blocked = "the administrator check (PIM-LastPrivileged.ps1) is not loaded -- $NotDone this run" }
-        elseif (@($Answer.heldKeys) -contains "$(& $KeyOf $r)".Trim().ToLowerInvariant()) { $r.blocked = "last Global Administrator guard: $($Answer.reason)" }
+        elseif (@($Answer.heldKeys) -contains "$(& $KeyOf $r)".Trim().ToLowerInvariant()) { $__own = if ($Answer.why -is [hashtable]) { $Answer.why["$(& $KeyOf $r)".Trim().ToLowerInvariant()] }; $r.blocked = $(if ($__own) { "$__own" } else { "last Global Administrator guard: $($Answer.reason)" }) }
+    }
+}
+
+function Set-PimOffboardUnnamedCheck {
+    # EMERGENCY-UNNAMED-1, before the turns of this run are given: a standing Global Administrator waits while no emergency account is named, so nobody
+    # else waits behind that person. 'blocked' says why. Who holds the role not readable = nobody here: the administrator check then holds all of them.
+    # An account that is off waits only when somebody chose to delete it (Set-PimUnnamedGoes). The administrator check does not ask about it, so when
+    # who holds the role can't be read, it waits here.
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Records = @(), [Parameter(Mandatory)][hashtable]$Context, [switch]$PlanOnly)
+    # Whether one is named can't be read: all of them wait in this step.
+    if (-not (Get-Command Test-PimEmergencyUnnamed -ErrorAction SilentlyContinue)) { return }
+    $state = Get-PimEmergencyUnnamedState -Context $Context -Step 'AdminOffboarding'; $asked = @{}; $Context['offboardUnnamedAsked'] = $asked
+    if ($state -notin 'empty', 'unknown') { return }
+    $recs = @(@($Records) | Where-Object { $null -ne $_ -and "$($_.principalId)".Trim() })
+    if (-not $recs.Count) { return }
+    if ($state -eq 'empty') { foreach ($r in $recs) { $asked["$($r.UserPrincipalName)".Trim().ToLowerInvariant()] = $true } }   # the last look before a step goes by this
+    if ($state -eq 'unknown') { foreach ($r in $recs) { $r.blocked = Get-PimUnnamedUnknownWhy }; Add-PimUnnamedUnknownLine -Context $Context -Scope 'AdminOffboarding'; return }
+    $off = @(@($recs | Where-Object { $_.PSObject.Properties['accountOff'] -and $_.accountOff }) | ForEach-Object { [pscustomobject]@{ rec = $_; userId = "$($_.principalId)"; upn = "$($_.UserPrincipalName)"; on = $false } })
+    try {
+        $read = Read-PimLastGaHolders -State (Get-PimLastGaState -Context $Context)
+        $users = @($recs | ForEach-Object { [pscustomobject]@{ key = "$($_.UserPrincipalName)"; userId = "$($_.principalId)"; action = $(if (@($_.steps) -contains 'disable') { 'disable' } else { 'memberships' }) } })
+        if (-not $read.ok -and $off.Count) {
+            Set-PimUnnamedGoes -People $off -Notebook (Get-PimUnnamedNotebook -Context $Context)
+            foreach ($x in $off) { if ($x.goes) { $x.rec.blocked = "who holds Global Administrator could not be read ($($read.error)); the next run looks again" } }
+        }
+        $h = Get-PimUnnamedHolds -Scope 'AdminOffboarding' -Users $users -Read $read -Context $Context -RunKind 'admin-offboarding' -Part -NoRecord:$PlanOnly
+        foreach ($r in $recs) { if ($h.ContainsKey("$($r.UserPrincipalName)".Trim().ToLowerInvariant())) { $r.blocked = Get-PimUnnamedWhy } }
+    } catch {
+        # an account that is off waits only when somebody chose to delete it; not known who = all of them
+        $__err = "$($_.Exception.Message)"; $__known = $false
+        try { Set-PimUnnamedGoes -People $off -Notebook (Get-PimUnnamedNotebook -Context $Context); $__known = $true } catch { $__known = $false }
+        foreach ($x in $off) { if (-not $__known -or $x.goes) { $x.rec.blocked = "it could not be checked whether this is the emergency account ($__err); the next run looks again" } }
+        Write-Warning "  [AdminOffboarding] who waits because no emergency account is named was not looked up before the turns ($__err); the administrator check asks it again"
     }
 }
 
@@ -12709,6 +13012,11 @@ function New-PimOffboardingProvider {
             if ($store.ok) { Write-PimOffboardAccess -Closed $closed.ToArray() -Context $ctx }
             # BLAST RADIUS, decided once for the whole pass (v1 10997-11009 budgeted the sweep).
             $destructive = @($live | Where-Object { -not $_.complete -and -not $_.blocked -and (@($_.steps | Where-Object { $_ -ne 'notice' }).Count -gt 0) })
+            # EMERGENCY-UNNAMED-1: who waits because no emergency account is named takes nobody's turn, and is no part of any count below
+            if (-not $ctx['offboardBlocked']) {
+                Set-PimOffboardUnnamedCheck -Records $destructive -Context $ctx -PlanOnly:([bool]$ctx['__pimWhatIf'] -or $mode -notmatch '(?i)^enforce')
+                $destructive = @($destructive | Where-Object { -not "$($_.blocked)".Trim() })
+            }
             if ((Get-Command Get-PimRemoveBudget -ErrorAction SilentlyContinue) -and -not ((Get-Command Test-PimGuardSettingsWait -ErrorAction SilentlyContinue) -and ((Test-PimGuardSettingsWait 'engine.remove-budget') -or (Test-PimGuardSettingsWait 'engine.disable-guard')))) {   # all of them wait then: nobody's turn is used
                 $turnLimit = [int](Get-PimRemoveBudget)
                 $turn = Select-PimOffboardTurn -Due $destructive -Limit $turnLimit -DisableLimit ([int](Get-PimDisableMaxCount))
@@ -12731,6 +13039,8 @@ function New-PimOffboardingProvider {
             $obReport = ($mode -notmatch '(?i)^enforce')
             if ($ctx['offboardBlocked'] -or $obReport) { & $obClear }   # nobody is offboarded by this pass
             if (-not $ctx['offboardBlocked']) { Set-PimOffboardAdminCheck -Records $destructive -Context $ctx -PlanOnly:([bool]$ctx['__pimWhatIf'] -or $obReport) }
+            # and who waits only in the check itself is no part of the counts below either
+            if (Get-Command Get-PimUnnamedWhy -ErrorAction SilentlyContinue) { $destructive = @($destructive | Where-Object { "$($_.blocked)" -cne (Get-PimUnnamedWhy) }) }
             $obStore = "$($ctx['offboardBlocked'])"
             if (-not $ctx['offboardBlocked'] -and $destructive.Count -gt 0) {
                 if (Get-Command Test-PimRemoveBudgetAllowed -ErrorAction SilentlyContinue) {
@@ -12829,7 +13139,7 @@ function New-PimOffboardingProvider {
             # somebody is really offboarded now: the releases this pass goes by are spent here, once
             if (@($l.steps | Where-Object { $_ -ne 'notice' }).Count -and (Get-Command Complete-PimGuardRelease -ErrorAction SilentlyContinue) -and -not (Complete-PimGuardRelease -Context $ctx -Scope 'AdminOffboarding')) { return [pscustomobject]@{ pimApplied = $false; reason = 'a release this plan needs is no longer there' } }
             $did = Invoke-PimAdminOffboardSteps -Live $l -Desired $item.desired -Context $ctx
-            $ended = [bool]$did.pimApplied
+            $ended = [bool]$did.pimApplied -and -not "$($did.pimWaits)"
             $did
             } finally {
                 if ($l.notOurs) { Complete-PimLeaverNote -Live $l -Context $ctx -Done $ended }
@@ -12948,9 +13258,8 @@ function Complete-PimRetiredGroupRow {
         if ($cs) {
             $key = if (Get-Command Get-PimStoreRowKey -ErrorAction SilentlyContinue) { "$(Get-PimStoreRowKey -Base $ent -Row $row)".Trim() } else { '' }
             if (-not $key) { Write-Warning ("  [{0}] '{1}': the group is gone, but its row in '{2}' has no store key -- take it out by hand." -f $Scope, $gn, $ent); return $false }
-            $cur = Get-PimSqlRow -ConnectionString $cs -Entity $ent -Key $key
-            if (-not (& $isSame $cur)) { return $false }
-            Remove-PimSqlRow -ConnectionString $cs -Entity $ent -Key $key
+            $cur = Remove-PimSqlRowWhen -ConnectionString $cs -Entity $ent -Key $key -While $isSame
+            if ($null -eq $cur) { return $false }
             if (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) {
                 try { [void](Write-PimAuditEvent -Action 'row.retire.completed' -Target "$ent|$key" -Before $cur -After ([ordered]@{ group = $gn; why = $Why })) } catch { Write-Warning ("  [{0}] row '{1}' taken out but NOT audited: {2}" -f $Scope, $key, $_.Exception.Message) }
             }
@@ -13085,6 +13394,7 @@ function New-PimGroupRetirementProvider {
                 foreach ($g in @(Get-PimGroupDefinitionRows)) { $n = "$($g.GroupName)".Trim().ToLowerInvariant(); if ($n) { $stillDesired[$n] = $true } }
             }
             $live = New-Object System.Collections.Generic.List[object]; $notThere = New-Object System.Collections.Generic.List[object]
+            $ctx['retireEmergencyList'] = if (Get-Command Get-PimEmergencyListMark -ErrorAction SilentlyContinue) { Get-PimEmergencyListMark }   # the list this plan is made with
             foreach ($r in $rows) {
                 $x = & $rec $r $false ''
                 $okPrefix = @($prefixes | Where-Object { $r.GroupName.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
@@ -13179,7 +13489,8 @@ function New-PimGroupRetirementProvider {
                             if ($okIds.Count) { Write-Host ("    [GroupRetirement] {0} group deletion(s) were approved by a SuperAdmin when they were committed -- applied without counting against the removal budget" -f $okIds.Count) -ForegroundColor Magenta }
                         }
                     }
-                    $rest = @($pending | Where-Object { -not ("$($_.itemId)".Trim() -and $okIds.ContainsKey("$($_.itemId)".Trim().ToLowerInvariant())) })
+                    # EMERGENCY-UNNAMED-1: a group that waits because no emergency account is named never counts here
+                    $rest = @($pending | Where-Object { -not ("$($_.itemId)".Trim() -and $okIds.ContainsKey("$($_.itemId)".Trim().ToLowerInvariant())) -and -not ((Get-Command Get-PimUnnamedWhy -ErrorAction SilentlyContinue) -and "$($_.blocked)" -ceq (Get-PimUnnamedWhy -Group)) })
                     $rb = Test-PimRemoveBudgetAllowed -ToRemove $rest.Count -Scope 'GroupRetirement' -Scanned $rows.Count -Operation 'delete group'
                     # YES-IS-FOR-THE-ID-1: name AND object id, so a yes never counts for a new group of the same name (a list held by an earlier version has no id: asked again)
                     $restKeys = @($rest | ForEach-Object { "delete-group|$("$($_.GroupName)".Trim().ToLowerInvariant())|$("$($_.groupId)".Trim().ToLowerInvariant())" })
@@ -13220,6 +13531,10 @@ function New-PimGroupRetirementProvider {
                 return [pscustomobject]@{ pimApplied = $false; reason = $blocked }
             }
             $gid = "$($l.groupId)"; $gn = "$($l.GroupName)"
+            # the list of emergency accounts, once more right before this group goes: other names on it = the next run looks at the group again
+            $__news = Get-PimEmergencyListNews -Was $ctx['retireEmergencyList'] -Context $ctx
+            $__wait = if ($__news.wait) { "$($__news.wait)" } elseif ($__news.changed -and ($__em = Get-PimRetireEmergency -GroupId $gid -Context $ctx)) { "$($__em.why)" }
+            if ($__wait) { Write-Host ("    [!] {0}: NOT retired -- {1}" -f $gn, $__wait) -ForegroundColor Yellow; return [pscustomobject]@{ pimApplied = $false; reason = $__wait } }
             # PIM 100.116 / framework 4.1b: the SQL admin group (the database's administrators + the Invardia Support app's
             # standing access) is never retired by PIM -- its members are never removed here.
             $sqlAdminNames = @('grp-pim-sql-admins')

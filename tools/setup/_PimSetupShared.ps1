@@ -191,7 +191,7 @@ function Get-PimSetupSqlUserGrantSql {
     $legacy = @($LegacyRoles | Where-Object { "$_" -and "$_" -notin @($Roles) })
     foreach ($r in $legacy) { if ("$r" -notin $okFixed) { throw "Grant-PimMiSql: legacy role '$r' is not one of $($okFixed -join ', ')." } }
     if ($legacy.Count) {
-        [void]$l.Add("IF NOT EXISTS (SELECT 1 FROM sys.crypt_properties cp JOIN sys.certificates c ON c.thumbprint = cp.thumbprint WHERE cp.major_id = OBJECT_ID(N'pim.usp_ApplyAccess') AND c.name LIKE N'pim[_]access[_]signer%')")
+        [void]$l.Add("IF NOT EXISTS (SELECT 1 FROM sys.crypt_properties cp JOIN sys.certificates c ON c.thumbprint = cp.thumbprint WHERE cp.major_id IN (OBJECT_ID(N'pim.usp_ApplyAccess'), OBJECT_ID(N'pimaccess.usp_ApplyAccess')) AND (c.name LIKE N'pim[_]access[_]signer%' OR c.name LIKE N'pimaccess[_]signer%'))")
         [void]$l.Add('BEGIN')
         foreach ($r in $legacy) { [void]$l.Add("    IF IS_ROLEMEMBER('$r', N'$n') = 0 ALTER ROLE [$r] ADD MEMBER $q;") }
         [void]$l.Add('END')

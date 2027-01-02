@@ -40,6 +40,8 @@
 Set-StrictMode -Off
 
 if ($null -eq $script:PimBreakGlassCache) { $script:PimBreakGlassCache = $null }
+# EMERGENCY-UNNAMED-1: is an empty list on record as empty? (Get-PimEmergencyListState)
+if ("$PSScriptRoot" -and -not (Get-Command Get-PimEmergencyListState -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-EmergencyListState.ps1') }
 
 function Get-PimBreakGlassSettingName { 'BreakGlassAccounts' }
 function Get-PimBreakGlassUnreadableMarker { '<break-glass-list-unreadable>' }
@@ -127,7 +129,9 @@ function Get-PimBreakGlassAccountStatus {
         storeAccounts   the SQL row only (what an editor shows and saves)
         legacyAccounts  the in-process global only (shown so an operator can move them into SQL; never the environment)
         storeConfigured is a SQL store expected in this process
-        storeOk         the SQL row was read (absent row = ok, empty)
+        storeOk         the list is known: it holds an account, or it is on record in this database that it is empty (EMERGENCY-UNNAMED-1)
+        rowRead         the SQL row itself was read (absent row = read, empty): enough to show and save the list, never to judge an account
+        listState       named | empty | unknown ('' = no store in this process); listCode = why it is unknown
         error           why not, when storeOk is $false
         ids             name -> the account ids the engine found for it (EMERGENCY-EVERY-ROAD-1, below)
         protected       accounts + those ids: what every guard compares with
@@ -159,6 +163,18 @@ function Get-PimBreakGlassAccountStatus {
             }
         }
     }
+    # EMERGENCY-UNNAMED-1: nobody on the list = is that on record? Only asked then, so a named list costs nothing more.
+    $rowRead = $ok; $listState = ''; $listCode = ''
+    if ($st.configured) {
+        if (-not $ok) { $listState = 'unknown'; $listCode = 'unread' }
+        elseif (@($store).Count -or @($legacy).Count) { $listState = 'named' }
+        elseif (-not (Get-Command Get-PimEmergencyListState -ErrorAction SilentlyContinue)) { $listState = 'unknown'; $listCode = 'unread'; $ok = $false; $err = 'PIM-EmergencyListState.ps1 is not loaded' }
+        else {
+            $ls = Get-PimEmergencyListState -ConnectionString $st.cs -NoCache:$NoCache
+            $listState = "$($ls.state)"; $listCode = "$($ls.code)"
+            if ($listState -ne 'empty') { $ok = $false; $err = $(if ("$($ls.why)") { "$($ls.why)" } else { 'the list of emergency accounts was changed just now' }); $script:PimBreakGlassCache = $null }
+        }
+    }
     $all = New-Object System.Collections.Generic.List[string]
     foreach ($a in (@($store) + @($legacy))) { if ($a -and -not $all.Contains($a)) { $all.Add($a) } }
     $prot = New-Object System.Collections.Generic.List[string]; $prot.AddRange($all); $idsOf = @{}
@@ -172,6 +188,9 @@ function Get-PimBreakGlassAccountStatus {
         legacyAccounts  = @($legacy)
         storeConfigured = [bool]$st.configured
         storeOk         = [bool]$ok
+        rowRead         = [bool]$rowRead
+        listState       = $listState
+        listCode        = $listCode
         error           = "$err"
     }
 }
@@ -262,6 +281,9 @@ function Set-PimBreakGlassAccountList {
         }
         # RECORD-FIRST-1: the list and its record are one step -- the record cannot be written = the list is not changed
         if (-not $Record -and "$Actor".Trim()) { $Record = New-PimBreakGlassListRecord -Actor $Actor -ActorSource $ActorSource -Before $before -After $list -Detail $AuditDetail }
+        # EMERGENCY-UNNAMED-1: the save itself writes down that the list was named, or was emptied on purpose -- in the same transaction
+        $markDone = $false
+        if ($Record -and (Get-Command Get-PimEmergencyListMarkStatement -ErrorAction SilentlyContinue)) { $Record = $Record.Clone(); $Record.also = Get-PimEmergencyListMarkStatement -State $(if ($list.Count) { 'named' } else { 'empty' }) -Count $list.Count; $markDone = $true }
         $withRecord = @{}; if ($Record) { $withRecord.Record = $Record; $recorded = $true }
         $n = Set-PimSqlSettingIfUnchanged -ConnectionString $ConnectionString -Name (Get-PimBreakGlassSettingName) -NewValueJson $json -ExpectedValueJson $raw @withRecord
         if ([int]$n -ne 1) {
@@ -270,8 +292,15 @@ function Set-PimBreakGlassAccountList {
     } else {
         try { $before = @(ConvertTo-PimBreakGlassList -Value (Get-PimSqlSetting -ConnectionString $ConnectionString -Name (Get-PimBreakGlassSettingName))) } catch { $before = $null }
         Set-PimSqlSetting -ConnectionString $ConnectionString -Name (Get-PimBreakGlassSettingName) -ValueJson $json
+        $markDone = $false
+    }
+    if (-not $markDone -and (Get-Command Get-PimEmergencyListMarkStatement -ErrorAction SilentlyContinue) -and (Get-Command Invoke-PimSqlNonQuery -ErrorAction SilentlyContinue)) {
+        try { $mk = Get-PimEmergencyListMarkStatement -State $(if ($list.Count) { 'named' } else { 'empty' }) -Count $list.Count; [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql $mk.sql -Parameters $mk.parameters) }
+        catch { Write-Warning "[break-glass] the list was saved; its record follows with the next run of the engine ($((("$($_.Exception.Message)") -split "`n")[0]))" }
     }
     Clear-PimBreakGlassCache
+    if (Get-Command Clear-PimEmergencyListCache -ErrorAction SilentlyContinue) { Clear-PimEmergencyListCache }
+    if ($list.Count -and (Get-Command Clear-PimUnnamedHold -ErrorAction SilentlyContinue)) { Clear-PimUnnamedHold }   # what waited because nobody was named goes on
     if (-not $recorded -and "$Actor".Trim() -and (Get-Command Write-PimSqlAuditEvent -ErrorAction SilentlyContinue)) {
         try {
             $r = New-PimBreakGlassListRecord -Actor $Actor -ActorSource $ActorSource -Before $before -After $list -Detail $AuditDetail
@@ -599,6 +628,36 @@ function Split-PimEmergencyRemovals {
     return @{ remove = $keep.ToArray(); held = $held.ToArray() }
 }
 
+function Get-PimEmergencyListMark {
+    <# The list of emergency accounts as one text, to see later in the run whether it is still the same. ok = $false: it can't be used now. -NoCache: read now. No store in this process: no question, and always the same. #>
+    param([switch]$NoCache)
+    $s = Get-PimBreakGlassAccountStatus -NoCache:$NoCache
+    return [pscustomobject]@{ ok = [bool](-not $s.storeConfigured -or $s.readable); state = "$($s.listState)"; why = "$($s.why)"; text = "$($s.listState)|$(@($s.accounts | Sort-Object) -join '|')" }
+}
+
+function Get-PimEmergencyListNews {
+    <# RIGHT BEFORE A WRITE that takes something away: the list is read once more, one question per write. -Was: the list the plan was made with (Get-PimEmergencyListMark).
+       @{ wait; changed }: wait = why this write waits for the next run ('' = it doesn't); changed = there are other names on it, so who is meant is asked again. #>
+    param([AllowNull()][object]$Was, [Parameter(Mandatory)][hashtable]$Context)
+    $now = Get-PimEmergencyListMark -NoCache
+    if (-not $now.ok) { return @{ wait = "the list of emergency accounts could not be read right before this change ($($now.why)); the next run looks again"; changed = $false } }
+    if ($Was -and $Was.ok -and $Was.text -ceq $now.text) { return @{ wait = ''; changed = $false } }
+    if ($now.state -eq 'empty') { return @{ wait = 'the list of emergency accounts was emptied during this run; the next run first looks who is Global Administrator'; changed = $true } }
+    if ("$($Context['__pimEmergencyListNow'])" -cne $now.text) { $Context['__pimEmergencyListNow'] = $now.text; $Context['__pimEmergencyGroups'] = @{} }   # the groups of the new names are read once
+    return @{ wait = ''; changed = $true }
+}
+
+function Test-PimEmergencyBeforeWrite {
+    <# The last look of the engine before one removal, or an end date on a right that had none. '' = go; else why it waits. -Items: the change, with the others that are made together with it. #>
+    param([Parameter(Mandatory)][string]$Scope, [Parameter(Mandatory)][object[]]$Items, [Parameter(Mandatory)][hashtable]$Context, [AllowNull()][object]$Was)
+    $news = Get-PimEmergencyListNews -Was $Was -Context $Context
+    if ($news.wait -or -not $news.changed) { return $news.wait }
+    $h = @((Split-PimEmergencyRemovals -Scope $Scope -Remove $Items -Context $Context).held)
+    if (-not $h.Count) { return '' }
+    if ($h[0].unread) { return "$($h[0].why); the next run looks again" }
+    return "$(@($h[0].accounts) -join ', ') is an emergency account now, and that keeps its access"
+}
+
 function Add-PimEmergencyOwnPlace {
     <#
       The emergency account gets, by itself and without an end, the access it now has through a group. Called right before that
@@ -796,7 +855,7 @@ function Import-PimBreakGlassFromEnvironment {
         $mk = Read-PimEnvImportMarker -ConnectionString $ConnectionString
         if ($mk.ContainsKey($envName)) { return [pscustomobject]$res }   # imported before: the stored list decides
         $s = Get-PimBreakGlassAccountStatus -ConnectionString $ConnectionString -NoCache
-        if (-not $s.storeOk) { throw "the stored list cannot be read: $($s.error)" }
+        if (-not $s.rowRead) { throw "the stored list cannot be read: $($s.error)" }
         $have = @($s.storeAccounts)
         $envList = @(@(ConvertTo-PimBreakGlassList -Value $hit.value) | Where-Object { Test-PimBreakGlassAccountEntry -Value "$_" })
         $add = @($envList | Where-Object { $have -notcontains $_ })

@@ -110,7 +110,7 @@ function Get-PimJobFailureAlert {
         return $out
     }
     # Held only by the administrator check: that check mails by itself (who waits, and what to do), so the job sends no second mail.
-    if ($status -eq 'held' -and $detail -match '\[(LAST-GLOBAL-ADMIN|ADMIN-CHECK-RETRY)\]' -and $detail -notmatch '(?i)PlanHash\s+[0-9a-f]{64}') {
+    if ($status -eq 'held' -and $detail -match '\[(LAST-GLOBAL-ADMIN|ADMIN-CHECK-RETRY|EMERGENCY-UNNAMED)\]' -and $detail -notmatch '(?i)PlanHash\s+[0-9a-f]{64}') {
         $out.reason = 'held by the administrator check, which sends its own mail'
         return $out
     }
@@ -179,7 +179,9 @@ function Get-PimJobAlertMailParts {
         $out.problem = "The job '$name' ran, but with a warning"
         $out.todo = 'Open the Jobs page: the job is shown amber with the reason'
         # PIM 100.75: the specifics (they change from run to run) are in the headline -- not part of the debounce key.
-        $out.headline = "The job '$name' ran, but needs a look: $(& $enc "$(Get-PimJobAlertField -Item $Run -Name 'detail')")"
+        # SUPPORT-CLOSE-READ-1: what follows about the end of support access (the SQL admin group, the last support decision) is Invardia's: cut, always at the end
+        $said = "$(Get-PimJobAlertField -Item $Run -Name 'detail')" -replace '(?s) -- (SQL admin group|support consent \().*$', ''
+        $out.headline = "The job '$name' ran, but needs a look: $(& $enc $said)"
         $out.actionHtml = 'Open the PIM Manager, <b>Jobs</b>: the job is shown amber with the reason. This mail is sent at most once a day while it lasts and stops by itself when the job runs clean.'
         return [pscustomobject]$out
     }

@@ -8,10 +8,15 @@
       switched off itself comes on again when its line is set back to Enabled.
     ADMIN-SAME-NAME-1: a sign-in name that now belongs to another account gives that account nothing by itself.
     HYBRID-LEAVER-1 / HYBRID-PASSWORD-1: the same record for the accounts in the company's own Active Directory (key 'ad:<account name>').
+    WORKER-OWN-LIST-1: these stand in a record of their own (pim.Settings 'AdminAccountKnownAd') from the first time the server worker saves them the
+      new way. That record says something about 'ad:' accounts only: whatever else stands in it is not read. Per account the entry with the newer time
+      counts, of the two records: an earlier version writes the shared one only, before the update and after a way back. The engine keeps the shared
+      one equal (Sync-PimAdminKnownShared), so an earlier version finds what is known now.
 
     END-DATES-1: what was said about the end date of a line, and when (key 'end:<name of the line>'): { upn; pair; dateFault; seenUtc; endsUtc; noMail; said }.
 
-  An entry: { id; on = on|off|''; by = pim|outside|''; utc; wants; askUtc; askBy; otherId; said; pw = owed|'' ; upn (own directory only) }.
+  An entry: { id; on = on|off|''; by = pim|outside|''; utc; wants; askUtc; askBy; otherId; said; pw = owed|'' ; upn, at = last change (own directory only) }.
+  In the worker's own record also { gone = yes; at }: no line has that name any more, and the shared record still has it.
   Not readable = nothing is switched on and nothing is given, and the run says so. No store wired at all (a plan on a desk) = no record.
 #>
 
@@ -36,44 +41,113 @@ function ConvertFrom-PimAdminKnownText {
     return $out
 }
 
+function Get-PimAdminKnownPart { <# PURE. Which part of the record an entry belongs to: ad (the company's own directory) or cloud (Entra, and the end dates). #> param([string]$Key) if ("$Key" -like 'ad:*') { 'ad' } else { 'cloud' } }
+
+function Get-PimAdminKnownTime {
+    # PURE. The newest time in an entry (changed, switched, asked), in ticks; 0 = none. A time more than an hour ahead is none.
+    param([AllowNull()][hashtable]$Entry, [datetime]$NowUtc = [datetime]::UtcNow)
+    $t = 0L; if (-not $Entry) { return $t }
+    foreach ($f in 'at', 'utc', 'askUtc') {
+        $d = [datetimeoffset]::MinValue
+        if ("$($Entry[$f])" -and [datetimeoffset]::TryParse("$($Entry[$f])", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d) -and $d.UtcDateTime -le $NowUtc.ToUniversalTime().AddHours(1) -and $d.UtcTicks -gt $t) { $t = $d.UtcTicks }
+    }
+    return $t
+}
+
+function Select-PimAdminKnownEntry {
+    <#
+      PURE. Two entries about one account -> the one that counts: the newer by its own time; one without a time never before one with a time. The same time,
+      or no time in both: the one that leaves the account as it is -- "somebody switched it off" before "on" before the rest -- else the first.
+    #>
+    param([AllowNull()][hashtable]$One, [AllowNull()][hashtable]$Two, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not $One) { return $Two }; if (-not $Two) { return $One }
+    $a = Get-PimAdminKnownTime -Entry $One -NowUtc $NowUtc; $b = Get-PimAdminKnownTime -Entry $Two -NowUtc $NowUtc
+    if ($a -ne $b) { return $(if ($a -gt $b) { $One } else { $Two }) }
+    $rank = { param($e) if ($e['on'] -eq 'off' -and $e['by'] -eq 'outside') { 2 } elseif ($e['on'] -eq 'on') { 1 } else { 0 } }
+    return $(if ((& $rank $Two) -gt (& $rank $One)) { $Two } else { $One })
+}
+
+function Join-PimAdminKnown {
+    # PURE. The two stored texts -> one map: from the worker's own record only the 'ad:' entries, and per account the one that counts (Select-PimAdminKnownEntry).
+    param([AllowNull()][object]$Shared, [AllowNull()][object]$Own, [datetime]$NowUtc = [datetime]::UtcNow)
+    $map = ConvertFrom-PimAdminKnownText -Text $Shared
+    if (-not "$Own".Trim()) { return $map }
+    $o = ConvertFrom-PimAdminKnownText -Text $Own
+    foreach ($k in @($o.Keys)) { if ((Get-PimAdminKnownPart $k) -eq 'ad') { $map[$k] = Select-PimAdminKnownEntry -One $o[$k] -Two $map[$k] -NowUtc $NowUtc } }
+    foreach ($k in @($map.Keys)) { if ($map[$k]['gone'] -and (Get-PimAdminKnownPart $k) -eq 'ad') { $map.Remove($k) } }
+    return $map
+}
+
 function Get-PimAdminKnown {
-    # The record: @{ wired; ok; map; raw; reason }. wired = there is a store at all. ok = $false: it could not be read.
+    # The record: @{ wired; ok; map; raw; rawAd; reason }. wired = there is a store at all. ok = $false: it could not be read.
     param([string]$ConnectionString = '')
     $cs = if ($ConnectionString) { $ConnectionString } else { Get-PimAdminKnownCs }
-    if (-not $cs -or -not (Get-Command Get-PimSqlSettingRaw -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ wired = $false; ok = $true; map = @{}; raw = $null; reason = '' } }
+    if (-not $cs -or -not (Get-Command Get-PimSqlSettingRaw -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ wired = $false; ok = $true; map = @{}; raw = $null; rawAd = $null; reason = '' } }
     try {
-        $raw = Get-PimSqlSettingRaw -ConnectionString $cs -Name 'AdminAccountKnown'
-        return [pscustomobject]@{ wired = $true; ok = $true; map = (ConvertFrom-PimAdminKnownText -Text $raw); raw = $raw; reason = '' }
-    } catch { return [pscustomobject]@{ wired = $true; ok = $false; map = @{}; raw = $null; reason = "what PIM Manager knows about the admin accounts could not be read: $($_.Exception.Message)" } }
+        $raw = Get-PimSqlSettingRaw -ConnectionString $cs -Name 'AdminAccountKnown'; $rawAd = Get-PimSqlSettingRaw -ConnectionString $cs -Name 'AdminAccountKnownAd'
+        return [pscustomobject]@{ wired = $true; ok = $true; map = (Join-PimAdminKnown -Shared $raw -Own $rawAd); raw = $raw; rawAd = $rawAd; reason = '' }
+    } catch { return [pscustomobject]@{ wired = $true; ok = $false; map = @{}; raw = $null; rawAd = $null; reason = "what PIM Manager knows about the admin accounts could not be read: $($_.Exception.Message)" } }
 }
 
 function Edit-PimAdminKnown {
     # Change the record: -Change { param($Map) } changes the map it gets. Several runs and the page write it, so it is read again when another one
     # was first. $true = saved, or there was nothing to save. Never throws.
-    param([Parameter(Mandatory)][scriptblock]$Change, [string]$ConnectionString = '')
+    # -Part: only the entries of that part are saved (Get-PimAdminKnownPart); the map has them all.
+    # -Change sees the names of this function too: no $k here, the callers' account stands in a $k of their own.
+    param([Parameter(Mandatory)][scriptblock]$Change, [string]$ConnectionString = '', [ValidateSet('cloud', 'ad')][string]$Part = 'cloud')
     $cs = if ($ConnectionString) { $ConnectionString } else { Get-PimAdminKnownCs }
     $global:PIM_AdminEndNotes = $null
-    $flat = { param($m) $s = [ordered]@{}; foreach ($k in @($m.Keys | Sort-Object)) { $e = [ordered]@{}; foreach ($f in @($m[$k].Keys | Sort-Object)) { if ("$($m[$k][$f])") { $e[$f] = "$($m[$k][$f])" } }; $s[$k] = $e }; ConvertTo-Json -InputObject $s -Depth 4 -Compress }
+    $flat = { param($m, $only) $s = [ordered]@{}; foreach ($k in @($m.Keys | Where-Object { -not $only -or (Get-PimAdminKnownPart $_) -eq $only } | Sort-Object)) { $e = [ordered]@{}; foreach ($f in @($m[$k].Keys | Sort-Object)) { if ("$($m[$k][$f])") { $e[$f] = "$($m[$k][$f])" } }; $s[$k] = $e }; ConvertTo-Json -InputObject $s -Depth 4 -Compress }
     try {
         foreach ($try in 1..6) {
             $now = Get-PimAdminKnown -ConnectionString $cs
             if (-not $now.wired) { return $true }
             if (-not $now.ok) { throw $now.reason }
-            $before = & $flat $now.map
+            $before = & $flat $now.map $Part
+            $each = @{}; if ($Part -eq 'ad') { foreach ($name in @($now.map.Keys)) { $each[$name] = & $flat @{ $name = $now.map[$name] } } }
             [void](& $Change $now.map)
-            $after = & $flat $now.map
+            $after = & $flat $now.map $Part
             if ($after -ceq $before) { return $true }
-            if ([int](Set-PimSqlSettingIfUnchanged -ConnectionString $cs -Name 'AdminAccountKnown' -NewValueJson $after -ExpectedValueJson $now.raw)) { return $true }
+            if ($Part -eq 'ad') { foreach ($name in @($now.map.Keys)) { if ((Get-PimAdminKnownPart $name) -eq 'ad' -and "$($each[$name])" -cne (& $flat @{ $name = $now.map[$name] })) { $now.map[$name]['at'] = [datetime]::UtcNow.ToString('o') } } }
+            # the 'ad:' entries go to their own record: the worker when it goes the new way, every other process where that record is there
+            $worker = (Get-Command Test-PimSqlWorkerProcess -ErrorAction SilentlyContinue) -and (Test-PimSqlWorkerProcess)
+            if ($Part -eq 'ad' -and $(if ($worker) { Test-PimWorkerOwnRecords -ConnectionString $cs } else { "$($now.rawAd)".Trim() })) {
+                # what the shared record still has and the map has no more is noted as gone, else it would come back from there
+                $had = ConvertFrom-PimAdminKnownText -Text $now.rawAd; $was = ConvertFrom-PimAdminKnownText -Text $now.raw
+                foreach ($name in @($was.Keys)) { if ((Get-PimAdminKnownPart $name) -eq 'ad' -and -not $now.map.ContainsKey($name)) { $now.map[$name] = $(if ($had[$name] -and $had[$name]['gone']) { $had[$name] } else { @{ gone = 'yes'; at = [datetime]::UtcNow.ToString('o') } }) } }
+                if ([int](Set-PimSqlSettingIfUnchanged -ConnectionString $cs -Name 'AdminAccountKnownAd' -NewValueJson (& $flat $now.map 'ad') -ExpectedValueJson $now.rawAd)) { return $true }
+                continue
+            }
+            $both = ConvertFrom-PimAdminKnownText -Text $now.raw   # the other part of the shared record stays as it is stored
+            foreach ($name in @($both.Keys)) { if ((Get-PimAdminKnownPart $name) -eq $Part) { $both.Remove($name) } }
+            foreach ($name in @($now.map.Keys)) { if ((Get-PimAdminKnownPart $name) -eq $Part) { $both[$name] = $now.map[$name] } }
+            if ([int](Set-PimSqlSettingIfUnchanged -ConnectionString $cs -Name 'AdminAccountKnown' -NewValueJson (& $flat $both '') -ExpectedValueJson $now.raw)) { return $true }
         }
         throw 'other runs saved at the same time'
     } catch { Write-Warning "  [admins] what PIM Manager knows about the admin accounts was not saved: $($_.Exception.Message)"; return $false }
+}
+
+function Sync-PimAdminKnownShared {
+    <#
+      The engine, at its tick: the 'ad:' entries of the shared record become what counts now (Join-PimAdminKnown), so an earlier version that comes back
+      knows who switched an account off. $true = it wrote. NEVER throws; no record of the worker = nothing to do.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try {
+        $now = Get-PimAdminKnown -ConnectionString $ConnectionString
+        if (-not $now.ok -or -not "$($now.rawAd)".Trim()) { return $false }
+        $text = { param($m) $s = [ordered]@{}; foreach ($k in @($m.Keys | Sort-Object)) { $e = [ordered]@{}; foreach ($f in @($m[$k].Keys | Sort-Object)) { if ("$($m[$k][$f])") { $e[$f] = "$($m[$k][$f])" } }; $s[$k] = $e }; ConvertTo-Json -InputObject $s -Depth 4 -Compress }
+        $new = & $text $now.map
+        if ($new -ceq (& $text (ConvertFrom-PimAdminKnownText -Text $now.raw))) { return $false }
+        return [bool][int](Set-PimSqlSettingIfUnchanged -ConnectionString $ConnectionString -Name 'AdminAccountKnown' -NewValueJson $new -ExpectedValueJson $now.raw)
+    } catch { Write-Warning "  [admins] what is known about the accounts in the own directory was not kept for an earlier version: $($_.Exception.Message)"; return $false }
 }
 
 function Set-PimAdminKnownState {
     # PIM Manager itself switched this account on or off, or made it: from now on that is what is known, also about which account it is.
     param([Parameter(Mandatory)][string]$Key, [string]$Id = '', [ValidateSet('on', 'off')][string]$State, [string]$By = 'pim', [hashtable]$Also = @{})
     $k = $Key.Trim().ToLowerInvariant(); if (-not $k) { return $false }
-    return (Edit-PimAdminKnown -Change {
+    return (Edit-PimAdminKnown -Part (Get-PimAdminKnownPart $k) -Change {
             param($m)
             if (-not $m.ContainsKey($k)) { $m[$k] = @{} }
             $e = $m[$k]
@@ -106,13 +180,14 @@ function Test-PimAdminKnownOther {
 
 function Get-PimAdminKnownLastOff {
     # Who switched these accounts off, from the history: sign-in name -> the moment PIM Manager did it last, and did not switch it on again since. Throws when it cannot be read.
+    # A line of the server worker ('worker: ...', pim.usp_WorkerAuditAdd) is about an account in the company's own directory, never about this one.
     param([string[]]$Upn = @())
     $out = @{}; $cs = Get-PimAdminKnownCs; $all = @($Upn | Where-Object { $_ })
     for ($n = 0; $n -lt $all.Count; $n += 500) {
         $p = @{}; $names = @(); $c = 0
         foreach ($u in @($all[$n..([Math]::Min($n + 499, $all.Count - 1))])) { $p["u$c"] = "$u"; $names += "@u$c"; $c++ }
         $seen = @{}
-        foreach ($r in @(Invoke-PimSqlQuery -ConnectionString $cs -Parameters $p -Sql ("SELECT Target, CASE WHEN Action = 'account.enable' THEN 1 ELSE 0 END AS IsOn, MAX(Ts) AS Ts FROM pim.AuditEvents WHERE Action IN ('account.disable','account.offboard.disable','account.enable') AND Result = 'ok' AND WhatIf = 0 AND Target IN ($($names -join ',')) GROUP BY Target, CASE WHEN Action = 'account.enable' THEN 1 ELSE 0 END"))) {
+        foreach ($r in @(Invoke-PimSqlQuery -ConnectionString $cs -Parameters $p -Sql ("SELECT Target, CASE WHEN Action = 'account.enable' THEN 1 ELSE 0 END AS IsOn, MAX(Ts) AS Ts FROM pim.AuditEvents WHERE Action IN ('account.disable','account.offboard.disable','account.enable') AND Result = 'ok' AND WhatIf = 0 AND ISNULL(ActorSource, N'') NOT LIKE N'worker:%' AND Target IN ($($names -join ',')) GROUP BY Target, CASE WHEN Action = 'account.enable' THEN 1 ELSE 0 END"))) {
             if ($r) { $seen["$($r.Target)".ToLowerInvariant() + "|$($r.IsOn)"] = [datetime]::SpecifyKind([datetime]$r.Ts, [DateTimeKind]::Utc) }
         }
         foreach ($k in @($seen.Keys | Where-Object { $_ -like '*|0' })) { $u = $k.Substring(0, $k.Length - 2); if (-not $seen.ContainsKey("$u|1") -or $seen[$k] -gt $seen["$u|1"]) { $out[$u] = $seen[$k] } }
@@ -294,8 +369,15 @@ function Save-PimAdminKnownRun {
             }
             if ($all -and $names.Count) { foreach ($u in @($m.Keys)) { if ($u -notlike 'ad:*' -and $u -notlike 'end:*' -and -not (& $named $u)) { $m.Remove($u) } } }
             Update-PimAdminEndNotes -Map $m -Rows $lines.ToArray() -All:$all -Started $begun
-            foreach ($u in @($m.Keys)) { if (-not $m[$u]['said']) { $t = @(Get-PimAdminKnownNeeds -Key $u -Entry $m[$u]); if ($t.Count) { $m[$u]['said'] = [datetime]::UtcNow.ToString('o'); foreach ($x in $t) { $mailed.Add("$u|$($x.text)") } } } }   # said first, sent after: of two runs only one sends
+            foreach ($u in @($m.Keys)) { if ((Get-PimAdminKnownPart $u) -eq 'cloud' -and -not $m[$u]['said']) { $t = @(Get-PimAdminKnownNeeds -Key $u -Entry $m[$u]); if ($t.Count) { $m[$u]['said'] = [datetime]::UtcNow.ToString('o'); foreach ($x in $t) { $mailed.Add("$u|$($x.text)") } } } }   # said first, sent after: of two runs only one sends
         }
+        $mailedAd = [System.Collections.Generic.List[string]]::new()   # the same for the accounts in the company's own directory
+        if (-not (Edit-PimAdminKnown -Part ad -Change {
+                    param($m)
+                    $mailedAd.Clear()
+                    foreach ($u in @($m.Keys)) { if ((Get-PimAdminKnownPart $u) -eq 'ad' -and -not $m[$u]['said']) { $t = @(Get-PimAdminKnownNeeds -Key $u -Entry $m[$u]); if ($t.Count) { $m[$u]['said'] = [datetime]::UtcNow.ToString('o'); foreach ($x in $t) { $mailedAd.Add("$u|$($x.text)") } } } }
+                })) { $mailedAd.Clear() }   # not noted = not sent, the next run does both
+        foreach ($x in $mailedAd) { $mailed.Add($x) }
         if (-not $ok) {
             foreach ($r in $lines) { $w = Get-PimAdminEndWait -Row $r; if ($w -and -not $w.endsUtc) { "The notice about the two end dates of $(if ("$($r.UserPrincipalName)".Trim()) { $r.UserPrincipalName } else { $r.UserName }) could not be stored. The access goes on, and the 24 hours before it ends have not begun. The next run tries again." } }
             return
@@ -316,7 +398,10 @@ function Save-PimAdminKnownRun {
             Action = 'Open PIM Manager, Admin accounts: there stands what you can do for each of them.'; Who = 'Customer'; Status = "Needs customer's action"; Problem = $title; Todo = 'Look at the account on Admin accounts' }
         $about = @($mailed | ForEach-Object { $_.Substring(0, $_.IndexOf('|')) } | Select-Object -Unique)
         # Not sent: the next run tries again, until one receiver took it. The 24 hours of END-DATES-1 go on: the page has said it.
-        [void](Edit-PimAdminKnown -Change { param($m) foreach ($u in $about) { if (-not $m.ContainsKey($u)) { continue }; if (-not $sent) { $m[$u]['said'] = '' } else { $m[$u]['noMail'] = '' } } })
+        foreach ($pt in 'cloud', 'ad') {
+            $of = @($about | Where-Object { (Get-PimAdminKnownPart $_) -eq $pt }); if (-not $of.Count) { continue }
+            [void](Edit-PimAdminKnown -Part $pt -Change { param($m) foreach ($u in $of) { if (-not $m.ContainsKey($u)) { continue }; if (-not $sent) { $m[$u]['said'] = '' } else { $m[$u]['noMail'] = '' } } })
+        }
         foreach ($t in $texts) { Write-Host "    [admins] $(if ($sent) { 'told to the SuperAdmins' } else { 'only on the page' }): $t" -ForegroundColor Yellow }
         if (-not $sent) { Write-Warning "  [admins] nobody could be mailed about $($texts.Count) admin account(s). It stands on Home and Admin accounts, and the next run tries the mail again." }
     } catch { Write-Warning "  [admins] what is new about the admin accounts was not handled ($($_.Exception.Message)); the next run tries again." }
@@ -327,7 +412,7 @@ function Set-PimAdminKnownAnswer {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Upn, [Parameter(Mandatory)][string]$What, [string]$ObjectId = '', [string]$By = '')
     $k = $Upn.Trim().ToLowerInvariant(); $id = $ObjectId.Trim()
     $said = @{ ok = $false; text = 'Nothing waits for an answer for this account any more. Load the page again.' }
-    $saved = Edit-PimAdminKnown -ConnectionString $ConnectionString -Change {
+    $saved = Edit-PimAdminKnown -ConnectionString $ConnectionString -Part (Get-PimAdminKnownPart $k) -Change {
         param($m)
         $said.ok = $false
         if (-not $m.ContainsKey($k)) { return }

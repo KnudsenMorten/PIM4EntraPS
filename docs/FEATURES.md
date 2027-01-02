@@ -858,8 +858,9 @@ deployment is a supported choice) and no credentials lying around.
 - **Import your departments straight from Entra.** ✅ 2026-06-15 — point the solution at a group
   naming convention (for example `ORG-*`) and one click pulls every matching Entra group in as a
   department for approval routing, with each group's owners brought along as the people who
-  approve for that department. Re-import any time: existing imported departments are refreshed in
-  place, nothing is duplicated, and any department you added by hand is left untouched. You set
+  approve for that department. Re-import any time: nothing is duplicated, no department is removed,
+  and an owner that is already set stays. If Entra has another owner, you see both side by side
+  before anything is saved, and tick the ones you want to take from Entra. You set
   and confirm the pattern right in Settings before importing.
 - **Intune and Defender XDR are read with the connector.** ✅ 2026-12-04 (3.1) Discovery and gaps reads your Intune and Defender XDR roles as soon as the Intune + Defender XDR connector is on. Check again reads them first, then refreshes the page.
 - **Findings stay when a source is off.** ✅ 2026-12-15 (3.1) When you switch off a source, its earlier findings in drift and coverage stay listed as not known. They are not shown as fixed just because the source is off.
@@ -1440,6 +1441,11 @@ deployment is a supported choice) and no credentials lying around.
   move re-points only the chosen assignment and carries every other row through untouched, and the
   system refuses to produce a plan that would drop any row. *Why it matters:* you always know what an
   authoring action will do before it happens, so there are no surprises and no silent data loss.
+- **Name your emergency accounts, and PIM Manager does not take their access away by itself.** — On the page **Emergency access**.
+  Until one is named, PIM Manager leaves everybody alone who is Global Administrator permanently: what it would do by itself
+  waits on **Guards**, Home says so, and the page asks before you revoke that role or make it eligible. Only a SuperAdmin
+  answers that question, names the emergency account, or lets one account go. Another administrator is told that a SuperAdmin
+  must do it, and nothing is changed.
 - **You decide whether a second person must approve.** — One switch under **Settings › Approvals & policy**,
   off by default: one administrator can do the work alone, and the audit says "approved alone". Switch it on, and another
   person must approve offboarding of an administrator with high rights, large revokes, changes to the emergency accounts
@@ -1854,14 +1860,16 @@ deployment is a supported choice) and no credentials lying around.
 - **One-click "Import departments from Entra" in Settings.** ✅ 2026-06-15 — the Settings →
   Departments area has an **Import** button: set or confirm a group naming pattern (default
   `ORG-*`) and the matching Entra groups are pulled in as departments for approval routing, with
-  each group's owners brought along. You get an at-a-glance result (how many were created, updated
-  and skipped), re-import is safe and never duplicates, and departments you added by hand are kept.
+  each group's owners brought along. An owner that is already set stays unless you choose the one
+  from Entra. Afterwards you read what happened by number and name, for example "3 owners changed,
+  9 kept". Re-import never duplicates and never removes a department.
 - **Bulk "Import approvers/owners from CSV" in Settings.** ✅ 2026-06-15 — upload a simple CSV
   (`Department;GroupName;approver1,approver2,…`) to set the approvers/owners for many departments
   at once, and optionally **rename** a department with an extra column. The file is read in your
-  browser and applied through the engine: the departments listed in the file are updated (and any
-  not yet present are created), while departments you don't mention are left exactly as they were.
-  You get a created / updated / renamed summary.
+  browser. Departments not yet present are created and an empty owner is filled in; another owner or
+  a new name is shown first, and is saved only when you tick it. A line without a person empties
+  nothing, and departments you don't mention are left exactly as they were.
+  You then read what was changed, kept, filled in and renamed.
 - **AD OU placement is now editable in Settings.** ✅ 2026-06-15 — the on-premises Active Directory
   organisational units where new admin accounts are created are surfaced in a dedicated card: one
   OU for general admins and one for high-privilege (tier-0) admins. You can read and update both in
@@ -2063,6 +2071,11 @@ deployment is a supported choice) and no credentials lying around.
   scripts and services use is closed on every installation and answers "not found" until it is opened for your
   installation through Invardia support. The Manager's own pages, sign-in and the person's own assistant are not
   affected.
+- **A program says what it had read.** 2026-12-30 (built, not tested, next version) — A change through the API must say what
+  the program had read before, so a newer change is never overwritten by an older one: `readDate` for
+  `POST /api/owner/extend`, and `read` for `POST /api/admin-accounts/modify`, `PUT /api/settings/departments`,
+  `PUT /api/access-map` (the whole list), `PUT /api/msp/tenants/{id}`, `PUT /api/msp/deployment-rings` and
+  `PUT /api/downlink/policy`. Without it nothing is saved: the answer is 409, and `readField` names the field.
 - **Chat in the Manager (Pro).** ✅ 2026-11-15 (3.1) — An **Ask** button in the Manager opens a chat: ask in plain words
   ("who can activate Global Administrator?", "which jobs failed today?") or have a change prepared. The answers come from
   your own Azure OpenAI deployment, and the chat works only through the assistant (MCP) tools your own role allows, so it

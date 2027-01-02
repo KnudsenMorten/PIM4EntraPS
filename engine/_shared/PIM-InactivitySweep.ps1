@@ -119,6 +119,8 @@ function Resolve-PimInactivityThreshold {
 # An account that must NEVER be auto-disabled by a sweep: an explicit Protected /
 # BreakGlass / Emergency flag, a super-admin marker, or a UPN/name matching the
 # configured break-glass pattern. Pure; no I/O.
+function Test-PimEmergencyLikeName { <# PURE. Does a name or a purpose say that this is an emergency account? #> param([AllowEmptyString()][AllowNull()][string]$Text) return ("$Text" -match 'break.?glass|emergency') }
+
 function Test-PimAdminSweepProtected {
     [CmdletBinding()]
     param([object]$Row)
@@ -129,11 +131,11 @@ function Test-PimAdminSweepProtected {
         if (Test-PimIaTruthy (Get-PimIaField -Row $Row -Names @($f))) { return $true }
     }
     $purpose = "$(Get-PimIaField -Row $Row -Names @('Purpose'))".ToLowerInvariant()
-    if ($purpose -match 'break.?glass|emergency') { return $true }
+    if (Test-PimEmergencyLikeName $purpose) { return $true }
     $upn = "$(Get-PimIaField -Row $Row -Names @('UserPrincipalName','Upn','UserName','Id'))".ToLowerInvariant()
     $pat = "$($global:PIM_BreakGlassPattern)".Trim().ToLowerInvariant()
     if ($pat -and $upn -and $upn -match [regex]::Escape($pat)) { return $true }
-    if ($upn -match 'break.?glass|emergency') { return $true }
+    if (Test-PimEmergencyLikeName $upn) { return $true }
     return $false
 }
 

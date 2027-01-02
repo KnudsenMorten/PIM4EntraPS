@@ -433,6 +433,13 @@ function New-PimStallRunReportRecord {
         if ($cls -eq 'update-access-refusal-missing') { $stxt = "security finding: the refusal of direct writes to the access table (who may use PIM Manager) is NOT in force: job $job, item $step (day $(Get-PimUplinkField $Entry 'sinceUtc')). The update itself is not held by it. The updater starts the database job, which sets the refusal again (three starts per release at once, then one a day), and every later run checks again. No customer action; still reported the next day = run the database job through the Support app. At most one report a day." }
         if ($cls -eq 'update-database-step-pending') { $stxt = "security finding: PIM's database schemas do not all belong to dbo, seen in at least three update runs in a row: job $job, item $step (day $(Get-PimUplinkField $Entry 'sinceUtc')). Their owner can take the refusal of direct writes to the access table (who may use PIM Manager) back. The update itself is not held by it. The database job hands them over and says why it did not (its log, and pim.Settings 'DatabaseSchemaOwner': state, detail, unknown, stops); three starts per release at once, then one a day. No customer action. At most one report a day." }
         if ($cls -eq 'update-database-step-pending' -and $step -match 'database-check') { $stxt = "security finding: the protection of PIM's own tables in the database is or was not as PIM made it (a protecting trigger missing or switched off, a procedure, view or trigger with a text PIM never shipped, or a table whose history is off): job $job, item $step (day $(Get-PimUplinkField $Entry 'sinceUtc')). pim.Settings 'DatabaseCheck' names each one: 'problems' = now, 'found' = with the time, also what was put right since. Find out who changed it. The update itself is not held by it. At most one report a day." }
+        # DATABASE-LOOK-1: counts only (Register-PimAccessRefusalReport -Answer look); the names are on the customer's own page
+        if ($cls -eq 'update-database-step-pending' -and $step -match '^database-look\.') {
+            $lk = if ($step -match '\.m(\d+)\.r(\d+)\.d(\d+)\.t(\d+)\.s(\d+)\.n(\d+)\.p(\d+)$') { "found something PIM did not make: $($matches[1]) member(s) of the strong roles, $($matches[2]) right(s) on the signed procedures, $($matches[3]) trigger(s) on the database, $($matches[4]) trigger(s) on PIM's tables, $($matches[5]) signed procedure(s), $($matches[6]) numbered procedure(s), $($matches[7]) thing(s) in the schema of the signed procedures" } else { 'could not see everything in the database' }
+            # only members and rights: nothing waited for them (Invoke-PimSqlAccessLook, goOn)
+            $lkNext = if ($step -match '\.d0\.t0\.s0\.n0\.p0$') { "Everything went on, and nothing was taken away. The customer's Health page names each one." } else { "The steps that make users, give rights and sign wait$(if ($step -notmatch '\.d0\.t0\.') { ', and those that write data' }); the rest goes on. The customer's Health page says what it is and what to do; support helps to find out whose it is." }
+            $stxt = "the database job ${lk}: job $job, item $step (day $(Get-PimUplinkField $Entry 'sinceUtc')). $lkNext At most one report a day."
+        }
         if ($cls -eq 'update-access-refusal-unread') { $stxt = "the updater could not read whether direct writes to the access table (who may use PIM Manager) are refused: job $job, item $step (day $(Get-PimUplinkField $Entry 'sinceUtc')$(if ($step -eq 'access-refusal.unread-3') { '; not read in at least three update runs in a row' })). This does not say they are allowed. The update itself is not held by it; every later run checks again and the update run says why. At most one report a day." }
         if ($cls -eq 'mail-settings-unread') { $stxt = "a mail was NOT sent because the mail settings could not be read from the database: item $step (the mail's type; day $(Get-PimUplinkField $Entry 'sinceUtc')). Mail goes on when the settings can be read again; this mail is not sent again by itself. Check if the customer missed something. At most one report per mail type and day." }
         return (Add-PimUplinkRunReportCode -Record (New-AitUplinkReport -Kind run @Common -Job $job -Outcome 'warning' -ErrorClass $cls -ErrorText $stxt -FailedStep $step) -ErrorClass $cls)
@@ -2163,7 +2170,11 @@ function Get-PimUplinkGuardState {
         $h = Read-PimUplinkSettingObject (& $GetSetting 'GuardHolds')
         if (-not $h.ok) { $st.error = "pim.Settings 'GuardHolds' is not readable"; return $st }
         $holds = New-Object System.Collections.Generic.List[object]
-        foreach ($x in @(Get-PimUplinkField $h.value 'holds')) { if ($null -ne $x) { $holds.Add($x) } }
+        # WORKER-OWN-LIST-1: the server worker's own holds, where it has a record of its own
+        $hw = Read-PimUplinkSettingObject (& $GetSetting 'GuardHoldsWorker')
+        if (-not $hw.ok) { $st.error = "pim.Settings 'GuardHoldsWorker' is not readable"; return $st }
+        $join = [bool](Get-Command Join-PimGuardHolds -ErrorAction SilentlyContinue)
+        foreach ($x in $(if ($join) { @(Join-PimGuardHolds -Shared $h.value -Own $hw.value) } else { @(Get-PimUplinkField $h.value 'holds') })) { if ($null -ne $x) { $holds.Add($x) } }
         $mass = New-Object System.Collections.Generic.List[object]
         # LITERALS (child-scope safe): the three policy breaker providers and their hold record (PIM-EngineProviders.ps1).
         $records = [ordered]@{ 'groupspolicies' = 'GroupsPolicyMassHold'; 'entrarolepolicies' = 'EntraRolePolicyMassHold'; 'azrespolicies' = 'AzResPolicyMassHold' }
@@ -2189,7 +2200,8 @@ function Get-PimUplinkGuardState {
         $r = Read-PimUplinkSettingObject (& $GetSetting 'GuardReleases')
         if ($r.ok) {
             $rl = New-Object System.Collections.Generic.List[object]
-            foreach ($x in @(Get-PimUplinkField $r.value 'releases')) { if ($null -ne $x) { $rl.Add($x) } }
+            $list = @(Get-PimUplinkField $r.value 'releases'); if ($join) { $list = @(Join-PimGuardReleaseUses -Releases $list -Used (Read-PimUplinkSettingObject (& $GetSetting 'GuardReleasesUsed')).value) }
+            foreach ($x in $list) { if ($null -ne $x -and $null -eq (Get-PimUplinkField $x 'change')) { $rl.Add($x) } }   # a changed limit released no list
             $st.releases = $rl.ToArray()
         }
     } catch { $st.releases = $null }
@@ -6424,6 +6436,17 @@ function Invoke-PimUplinkJob {
             } catch { Write-Warning "[uplink] the result of the support access sweep could not be written down: $($_.Exception.Message)" }
         }
     }
+    # SUPPORT-CLOSE-READ-1: is the Support app still in the group that administers the SQL server? Every hour from the end of a support session
+    # until one complete reading is clean, then once a day (PIM-SupportGroup.ps1, GET only, the rights the engine holds for its own work). Not in
+    # the update job (it holds no such right), not in a flush before a mail, not in a what-if. The block SupportGroup is sent only while its own
+    # setting (pim.Settings SupportGroupReport) is on; off by default, until Invardia says it is live.
+    # The block is the ONLY way out: this run's detail, warning and stored output say nothing about the reading, also while the block is on.
+    $sgRep = $null; $sgSend = $false; $sgOnlyEnd = [bool]($Job -and $Job.PSObject.Properties['onlySupportEnd'] -and $Job.onlySupportEnd)
+    if ("$cs".Trim() -and -not $PostUpdate -and -not $WhatIf -and $MaxPerCycle -le 0 -and (Get-Command Invoke-PimSupportGroupJobStep -ErrorAction SilentlyContinue)) {
+        if ($on -and -not $sgOnlyEnd) { $sgSend = Test-PimSupportGroupSendOn -ConnectionString $cs }
+        $sgRep = Invoke-PimSupportGroupJobStep -ConnectionString $cs -AppIds @($(if ($jitState) { "$($jitState.appId)" })) `
+                     -AppIdUnread ([bool](-not $jitState -or ($jitState.installed -ne $false -and (-not $jitState.read -or (-not "$($jitState.appId)".Trim() -and $jitState.userExists -ne $false))))) -SendBlock $sgSend -NowUtc $NowUtc
+    }
     # what a run that sends nothing says about it: only when something was taken back, or needs a look
     $jitLook = [bool](($jitSweep -or $jitState) -and (Test-PimSupportJitNeedsLook -Sweep $jitSweep -State $jitState))
     $jitQuiet = {
@@ -6590,6 +6613,7 @@ function Invoke-PimUplinkJob {
     $cyc = @{}
     if ($MaxPerCycle -gt 0) { $cyc['MaxPerCycle'] = $MaxPerCycle }
     if ($PostUpdate) { $cyc['ForceHeartbeat'] = $true }   # 3.1.72 K2: the post-update heartbeat never waits for its slot
+    if ($sgRep -and $sgSend) { $cyc['ForceHeartbeat'] = $true }   # SUPPORT-CLOSE-READ-1: a reading exists only in the run that made it
     # POSTUPDATE-HB-PARTIAL-1 (2026-12-07): ...and it carries partial facts -- no setupSteps (Invardia keeps the stored list),
     # never an edition below the last full heartbeat's (Invoke-PimUplinkCycle -PartialFacts)
     if ($PostUpdate) { $cyc['PartialFacts'] = $true }
@@ -6705,6 +6729,9 @@ function Invoke-PimUplinkJob {
     if (Test-PimUplinkOptInOn -Name 'Warnings') { $rfJob['Warnings'] = { $rfW = New-PimUplinkWarningsField -Failures $rfJobFails; if ($null -ne $rfW) { @{ list = $rfW } } } }
     if ($rfJobQ -and (Test-PimUplinkOptInOn -Name 'Sources')) { $rfJob['Sources'] = { $rfS = New-PimUplinkSourcesField -Header (@(& $rfJobQ (Get-PimUplinkSecurityHeaderSql)) | Select-Object -First 1); if ($null -ne $rfS) { @{ list = $rfS } } } }
 
+    # SUPPORT-CLOSE-READ-1: what THIS run read in the group that administers the SQL server, from memory (never from the store). OFF until Invardia takes it
+    if ($sgRep -and $sgSend) { $rfJobSg = $sgRep.block; $rfJob['SupportGroup'] = { $rfJobSg } }
+
     # LICENCE-USAGE-1: the managed admins against the licence's cap
     $rfJobLic = $lic; $rfJobTid = $tid
     if ($rfJobQ -and (Get-Command New-PimUplinkLicenceUsageField -ErrorAction SilentlyContinue)) { $rfJob['LicenceUsage'] = { New-PimUplinkLicenceUsageField -License $rfJobLic -TenantId $rfJobTid -Rows @(& $rfJobQ (Get-PimUplinkLicenceUsageSql)) -RowsRead $true -NowUtc $rfJobNow } }
@@ -6721,7 +6748,7 @@ function Invoke-PimUplinkJob {
         $ssaJobGroup = 'grp-pim-sql-admins'
         try { if (Get-Command Get-PimInstallName -ErrorAction SilentlyContinue) { $ssaJobGroup = "$(Get-PimInstallName -Role sqlAdminGroup)".Trim() } elseif ("$($env:PIM_SQL_ADMIN_GROUP)".Trim()) { $ssaJobGroup = "$($env:PIM_SQL_ADMIN_GROUP)".Trim() } } catch { }
         if (-not $ssaJobGroup) { $ssaJobGroup = 'grp-pim-sql-admins' }
-        # The tick reads NO ARM (Test-PimUplink EP18), so the SQL server's Entra administrator is not read here: the group is
+        # This file reads NO ARM (Test-PimUplink EP18; PIM-SupportGroup.ps1 reads the administrator), so the group is
         # the install's SQL admin group BY NAME (the name the install recorded; the -Arm seam stays for a caller that may).
         $ssaSb = {
             $ssaJobPrevTo = $global:PIM_RestTimeoutSec
@@ -6822,13 +6849,16 @@ function Invoke-PimUplinkJob {
             $detail += ' -- WARNING: support access needs a look'
         }
     }
+    # SUPPORT-CLOSE-READ-1: only whether the block arrived is kept, for the page; nothing of the reading in this run's result. Without this
+    # installation's key a heartbeat names nobody and carries no block: then nothing arrived
+    if ($sgRep -and $sgSend -and $r.heartbeat -and "$($r.mode)" -eq 'identified' -and @($r.additiveHeldFields) -notcontains 'SupportGroup') { Update-PimSupportGroupKept -ConnectionString $cs -Reading $sgRep -ToInvardia $true -Sent $true }
     # OPEN-01: the UPDATER's last decision from Invardia's consent channel (pim.Settings SupportConsentState) reaches Invardia
     # in this run's report. Information only: the engine reads it, it never applies consent (framework "SUPPORT ACCESS" point 2).
     try {
         $scRec = & $get 'SupportConsentState'; if ($scRec -is [string] -and "$scRec".Trim().StartsWith('{')) { $scRec = "$scRec" | ConvertFrom-Json }
         if ($scRec -and "$($scRec.action)") {
             $detail += " -- support consent ($($scRec.atUtc)): $($scRec.consent), session $($scRec.session) -> $($scRec.action)$(if ("$($scRec.action)" -ne 'nothing') { " $($scRec.result)" })"
-            if ("$($scRec.result)" -eq 'failed') { $detail += " ($("$($scRec.detail)".Trim()))" }
+            if ("$($scRec.result)" -in @('failed', 'pending')) { $detail += " ($("$($scRec.detail)".Trim()))" }
         }
     } catch { }
     [pscustomobject]@{ ran = [bool]$r.ran; whatIf = [bool]$WhatIf; detail = $detail
